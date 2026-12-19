@@ -37,8 +37,8 @@ pnpm check
 
 本项目（含前端站点与配套油猴脚本）采用 **[GNU Affero General Public License v3.0 only（AGPL-3.0-only）](./LICENSE)** 开源，版权声明见 [NOTICE](./NOTICE)。
 
-- 你可以自由使用、学习、修改与分发，但任何修改版本**无论是分发还是通过网络对外提供服务**，都必须以同样的 AGPL-3.0 协议向所有用户公开**完整对应源码**（AGPL 第 13 条网络条款）；
-- 衍生作品必须保留版权声明与许可证全文，并明确标注修改内容；
-- 站点页脚已附带指向源码仓库的链接，以满足网络使用者获取源码的要求。
-
-Copyright (C) 2026 NanoRocky
+<div align="center">
+  <a title="CDN" target="_blank" href="https://www.cloudflare.com/"><img src="https://img.shields.io/badge/CDN-Cloudflare-blue" alt="Cloudflare"></a>&nbsp;
+  <a title="CDN2" target="_blank" href="https://edgeone.ai/"><img src="https://img.shields.io/badge/CDN-Tencent%20EdgeOne-blue" alt="Tencent EdgeOne"></a>&nbsp;
+  <a title="Copyright" target="_blank" href="https://nanorocky.top/"><img src="https://img.shields.io/badge/Copyright%20%C2%A9%202023--2026-NanoRocky-red" alt="Copyright"></a>
+</div>
