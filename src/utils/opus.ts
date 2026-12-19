@@ -82,7 +82,7 @@ export function extractVideoTarget(rawInput: string): ParsedVideoTarget | null {
     };
   }
 
-  // 2. 匹配 av 号（如 av170001 或 /video/av170001）
+  // 2. 匹配 av 号（如 av1xxxx1 或 /video/av1xxxx1）
   const avMatch = trimmed.match(/(?:^|\/|\b)av(\d{1,12})\b/i);
   if (avMatch) {
     const aid = avMatch[1];
@@ -310,7 +310,7 @@ export function secureSample<T>(list: readonly T[], count: number): T[] {
   return copy.slice(0, target);
 }
 
-/** 将多维度拉取结果按“多选交集”规则合并成候选人清单（支持粉丝团最低等级/点亮状态与关注满 N 天限制） */
+/** 将多维度拉取结果按“多选交集”规则合并成候选人清单（支持粉丝团最低等级/点亮状态、关注满 N 天与 UP 主本人直通规则） */
 export function buildIntersectionPool(
   payload: CollectResponsePayload,
   requiredDims: FetchDimension[],
@@ -318,9 +318,14 @@ export function buildIntersectionPool(
     fansClubMinLevel?: number | null;
     fansClubRequireLighted?: boolean;
     followersMinDays?: number | null;
+    /** 默认 false（忽略 UP 主自己）；勾选 true 后若符合除关注外的参与要求则直通入池 */
+    includeUpOwner?: boolean;
   },
 ): CandidateProfile[] {
   if (requiredDims.length === 0) return [];
+
+  const upMid = String(payload.detail.upMid || "").trim();
+  const includeUpOwner = Boolean(options?.includeUpOwner);
 
   // 预先为所有已拉取维度构建 O(1) 查询表，避免大数据量合并时出现 O(N²) 扫描
   const allDimsOrder: readonly FetchDimension[] = [
@@ -374,30 +379,13 @@ export function buildIntersectionPool(
     }
   }
 
-  // 以人数最少的维度作为种子求交集，提升效率
-  const sortedDims = [...requiredDims].sort(
-    (a, b) => (uidMaps.get(a)?.size ?? 0) - (uidMaps.get(b)?.size ?? 0),
-  );
-  const seedDim = sortedDims[0];
-  const seedMap = uidMaps.get(seedDim);
-  if (!seedMap) return [];
-
   const minFansClubLevel = normalizePositiveInt(options?.fansClubMinLevel);
   const minFollowDays = normalizePositiveInt(options?.followersMinDays);
   const nowSec = Math.floor(Date.now() / 1000);
   const merged: CandidateProfile[] = [];
 
-  for (const uid of seedMap.keys()) {
-    let matchedAll = true;
-    for (let i = 1; i < sortedDims.length; i++) {
-      if (!uidMaps.get(sortedDims[i])?.has(uid)) {
-        matchedAll = false;
-        break;
-      }
-    }
-    if (!matchedAll) continue;
-
-    // 合并所有可用维度里的用户基础字段（包括仅用于免去判断的 guards / fansClub）
+  /** 从全部可用维度中汇总某位候选人的基础画像 */
+  const collectUserFields = (uid: string) => {
     let uname = "";
     let avatar = "";
     let level: number | null = null;
@@ -448,39 +436,120 @@ export function buildIntersectionPool(
         ? followerEntry.actionTime
         : null;
 
-    // 若抽选要求勾选了「关注 UP 主」并设置了关注满 N 天，按 mtime 时间戳校验
-    if (requiredDimSet.has("followers") && minFollowDays !== null) {
-      if (!followTime || nowSec - followTime < minFollowDays * 86400) {
-        continue;
-      }
-    }
-
-    // 若抽选要求勾选了「粉丝团」并设置了最低等级或要求灯牌点亮，执行对应校验
-    if (requiredDimSet.has("fansClub")) {
-      if (minFansClubLevel !== null && medalLevel < minFansClubLevel) {
-        continue;
-      }
-      if (options?.fansClubRequireLighted && medalLighted !== true) {
-        continue;
-      }
-    }
-
-    merged.push({
-      uid,
-      uname: uname || `UID_${uid}`,
+    return {
+      uname,
       avatar,
       level,
-      following: null,
-      follower: null,
       guardLevel,
       medalLevel,
       medalName,
-      inFansClub,
       medalLighted,
-      followTime,
       commentText,
       badges,
-    });
+      inFansClub,
+      followTime,
+    };
+  };
+
+  // 以人数最少的维度作为种子求交集，提升效率
+  const sortedDims = [...requiredDims].sort(
+    (a, b) => (uidMaps.get(a)?.size ?? 0) - (uidMaps.get(b)?.size ?? 0),
+  );
+  const seedDim = sortedDims[0];
+  const seedMap = uidMaps.get(seedDim);
+
+  if (seedMap) {
+    for (const uid of seedMap.keys()) {
+      // UP 主本人由下方专属分支统一处理（默认忽略；勾选时忽略关注且直通）
+      if (upMid && uid === upMid) continue;
+
+      let matchedAll = true;
+      for (let i = 1; i < sortedDims.length; i++) {
+        if (!uidMaps.get(sortedDims[i])?.has(uid)) {
+          matchedAll = false;
+          break;
+        }
+      }
+      if (!matchedAll) continue;
+
+      const fields = collectUserFields(uid);
+
+      // 若抽选要求勾选了「关注 UP 主」并设置了关注满 N 天，按 mtime 时间戳校验
+      if (requiredDimSet.has("followers") && minFollowDays !== null) {
+        if (
+          !fields.followTime ||
+          nowSec - fields.followTime < minFollowDays * 86400
+        ) {
+          continue;
+        }
+      }
+
+      // 若抽选要求勾选了「粉丝团」并设置了最低等级或要求灯牌点亮，执行对应校验
+      if (requiredDimSet.has("fansClub")) {
+        if (minFansClubLevel !== null && fields.medalLevel < minFansClubLevel) {
+          continue;
+        }
+        if (options?.fansClubRequireLighted && fields.medalLighted !== true) {
+          continue;
+        }
+      }
+
+      merged.push({
+        uid,
+        uname: fields.uname || `UID_${uid}`,
+        avatar: fields.avatar,
+        level: fields.level,
+        following: null,
+        follower: null,
+        guardLevel: fields.guardLevel,
+        medalLevel: fields.medalLevel,
+        medalName: fields.medalName,
+        inFansClub: fields.inFansClub,
+        medalLighted: fields.medalLighted,
+        followTime: fields.followTime,
+        commentText: fields.commentText,
+        badges: fields.badges,
+      });
+    }
+  }
+
+  // 若用户勾选了「允许 UP 主自己参与抽选」：忽略关注（自己不能关注自己），仅校验其余已选参与要求
+  if (includeUpOwner && upMid) {
+    const ownerRequiredDims = requiredDims.filter((d) => d !== "followers");
+    const ownerMatchedNonFollowDims = ownerRequiredDims.every((dim) =>
+      uidMaps.get(dim)?.has(upMid),
+    );
+    if (ownerMatchedNonFollowDims) {
+      const fields = collectUserFields(upMid);
+      let meetsOwnerMedal = true;
+      if (requiredDimSet.has("fansClub")) {
+        if (minFansClubLevel !== null && fields.medalLevel < minFansClubLevel) {
+          meetsOwnerMedal = false;
+        }
+        if (options?.fansClubRequireLighted && fields.medalLighted !== true) {
+          meetsOwnerMedal = false;
+        }
+      }
+      if (meetsOwnerMedal) {
+        merged.unshift({
+          uid: upMid,
+          uname: fields.uname || payload.detail.upName || `UID_${upMid}`,
+          avatar: fields.avatar || payload.detail.upAvatar || "",
+          level: fields.level,
+          following: null,
+          follower: null,
+          guardLevel: fields.guardLevel,
+          medalLevel: fields.medalLevel,
+          medalName: fields.medalName,
+          inFansClub: fields.inFansClub,
+          medalLighted: fields.medalLighted,
+          followTime: null,
+          commentText: fields.commentText,
+          badges: fields.badges,
+          isUpOwnerSelf: true,
+        });
+      }
+    }
   }
 
   return merged;
@@ -500,6 +569,12 @@ export function applyLocalFilters(
   const exempted: ExemptedEntry[] = [];
 
   for (const user of candidates) {
+    // UP 主自己（用户主动勾选允许参与时）不经过过滤条件与免去规则，直接入池
+    if (user.isUpOwnerSelf) {
+      passed.push(user);
+      continue;
+    }
+
     // 优先检查过滤免去条件（舰长 / 粉丝团及等级 >= N）：命中即直接保留
     const exemptReason = getFilterExemptionReason(user, filters);
     if (exemptReason) {
@@ -555,15 +630,23 @@ export function applyLocalFilters(
   return { passed, filteredOut, exempted };
 }
 
-/** 生成一组高仿真本地演示数据（适配动态 / 视频 / 全局三种抽选模式） */
+/** 生成一组高仿真本地演示数据（适配动态 / 视频 / 全局三种抽选模式，共 120 位模拟参与者） */
 export function buildDemoDataset(
   mode: LotterySourceMode = "dynamic",
-  targetId = "1280410466309373954",
+  targetId?: string,
 ): {
   payload: CollectResponsePayload;
   candidates: CandidateProfile[];
 } {
-  const names = [
+  const safeTargetId =
+    targetId ||
+    (mode === "video"
+      ? "BV1xxxxxxxxx"
+      : mode === "global"
+        ? "1xxxx1"
+        : "1xxxxxx1");
+
+  const normalNames = [
     "奶糖布丁喵",
     "星野光咲",
     "芝士脆波波",
@@ -584,9 +667,6 @@ export function buildDemoDataset(
     "奶油小方包",
     "抹茶千层卷",
     "栗子蒙布朗",
-    "纯转发抽奖机器人01",
-    "欧皇分母号233",
-    "小透明一号",
     "幸运锦鲤喵",
     "星尘流浪记",
     "风铃草之夏",
@@ -594,34 +674,174 @@ export function buildDemoDataset(
     "蜜瓜奶昔猫",
     "落日橘子海",
     "极光旅人",
-    "抽奖专业户99",
     "云端折纸鹤",
     "琥珀糖霜",
     "琉璃月下猫",
     "冰美式不加糖",
     "松果收藏家",
+    "柚子蜂蜜茶",
+    "晚风吹麦浪",
+    "银河投递员",
+    "奶盖波霸喵",
+    "小熊软糖铺",
+    "云朵棉花糖",
+    "霜降白露君",
+    "柠檬汽水糖",
+    "繁星放映厅",
+    "半糖芋泥波",
+    "猫耳耳机娘",
+    "初雪红豆汤",
+    "暖阳橘猫酱",
+    "深海鲸落蓝",
+    "朝露青提冰",
+    "焦糖可丽饼",
+    "月见团子君",
+    "折耳布偶喵",
+    "夏日花火祭",
+    "微风拂竹林",
+    "芝士厚蛋烧",
+    "椰青冰拿铁",
+    "青苹果乐园",
+    "甜筒脆皮猫",
+    "星轨记录仪",
+    "薄雾晨光里",
+    "草莓奶冻卷",
+    "枫叶书签酱",
+    "晴空纸飞机",
+    "肉桂苹果派",
+    "白昼流星雨",
+    "桃气气泡饮",
+    "蓝风铃小筑",
+    "黑糖珍珠喵",
+    "云端织梦师",
+    "晚樱花瓣雨",
+    "海风明信片",
+    "可露丽甜点",
+    "星河漫游者",
+    "桂花酒酿圆",
+    "奶油泡芙君",
+    "银杏落叶季",
+    "冰镇西瓜汁",
+    "月色小夜曲",
+    "焦糖吐司猫",
+    "蓝莓芝士塔",
+    "萤火夏夜风",
+    "椰丝小方糕",
+    "晴天娃娃酱",
+    "茉莉奶绿冰",
+    "星屑拾荒者",
+    "红丝绒蛋糕",
+    "山茶花开时",
+    "橘猫晒太阳",
+    "苏打水泡泡",
+    "云间白鹭飞",
+    "香草冰淇淋",
+    "秋日栗子糕",
+    "暮色温柔猫",
+    "抹茶红豆冰",
+    "彩虹糖果屋",
+    "松露巧克力",
+    "海盐芝士卷",
+    "微醺梅子酒",
+    "星光小火车",
+    "冬日热可可",
+    "糯米糍团子",
+    "铃兰花语喵",
+    "清风徐来君",
+    "蜂蜜厚多士",
   ];
 
+  const filterDemoNames = [
+    "纯转发抽奖机器人01",
+    "欧皇分母号233",
+    "抽奖专业户99",
+    "天天转发抽大奖",
+    "万年中奖绝缘体",
+    "狂关薅羊毛小号02",
+    "纯转抽奖分母君",
+    "全自动转发机器",
+    "每天一转求欧气",
+    "小透明一号",
+    "新注册小号07",
+    "纯抽奖打卡机",
+    "分母专业户08",
+    "转发抽奖专用号",
+    "蹲奖小分队11",
+    "抽奖必中许愿号",
+    "薅羊毛冲冲冲",
+    "零互动小透明",
+  ];
+
+  const allNames = [...normalNames, ...filterDemoNames];
+  const normalCount = normalNames.length;
   const now = Date.now();
-  const candidates: CandidateProfile[] = names.map((uname, idx) => {
-    const uid = String(10086000 + idx * 137);
-    const isLotteryBot = uname.includes("抽奖") || uname.includes("分母");
-    const isExemptDemo = idx === 23;
-    const level = isLotteryBot || isExemptDemo ? 2 : (idx % 4) + 3;
-    const following = isLotteryBot ? 2450 : 40 + ((idx * 37) % 420);
-    const follower = isLotteryBot ? 1 : 12 + ((idx * 53) % 860);
-    const guardLevel = idx < 6 ? 3 : 0;
-    const medalLevel = isExemptDemo ? 15 : idx < 20 ? 6 + (idx % 12) : 0;
-    // 演示数据：模拟不同关注天数（3 天 ~ 400 天），方便直观体验「关注满 N 天」筛选
-    const demoFollowDays = idx < 6 ? 180 + idx * 35 : 3 + ((idx * 17) % 150);
-    const followTime = Math.floor(now / 1000) - demoFollowDays * 86400;
-    // 演示数据：舰长与偶数号粉丝牌模拟已点亮，其余粉丝牌（含 idx=23）模拟已熄灭，方便直观对比开关效果
+  const nowSec = Math.floor(now / 1000);
+
+  // 演示免去条件账号索引：2 位舰长 + 4 位粉丝团成员（同时触发默认过滤规则，便于展示「免去保留」效果）
+  const exemptDemoSet = new Set([10, 11, 20, 25, 30, 35]);
+
+  const candidates: CandidateProfile[] = allNames.map((uname, idx) => {
+    const uid = `1xxxxx${String(idx + 1).padStart(3, "0")}`;
+    const isFilterBot = idx >= normalCount;
+    const isExemptDemo = exemptDemoSet.has(idx);
+
+    // 12 位大航海：2 位总督 + 3 位提督 + 7 位舰长
+    const guardLevel = idx < 2 ? 1 : idx < 5 ? 2 : idx < 12 ? 3 : 0;
+
+    // 共 60 位拥有粉丝牌（12 位大航海 + 48 位普通粉丝团，等级覆盖 LV.2 ~ LV.30）
+    const medalLevel =
+      guardLevel === 1
+        ? 28 + (idx % 3)
+        : guardLevel === 2
+          ? 22 + (idx % 5)
+          : guardLevel === 3
+            ? 16 + (idx % 6)
+            : idx < 60
+              ? 2 + ((idx * 5) % 21)
+              : 0;
+
+    // 账号等级：纯抽奖/小号偏低（LV.1~2），常规用户 LV.3~6
+    const level = isFilterBot
+      ? (idx % 2) + 1
+      : isExemptDemo
+        ? 2
+        : 3 + (idx % 4);
+
+    // 关注数 / 粉丝数：纯抽奖/狂关号触发上下限，常规用户健康分布
+    const following = isFilterBot
+      ? 1850 + (idx - normalCount) * 75
+      : 35 + ((idx * 29) % 480);
+    const follower = isFilterBot ? idx % 3 : 10 + ((idx * 47) % 1280);
+
+    // 模拟多样化的关注时长（2 天 ~ 450 天），方便体验 ≥7 / ≥30 / ≥90 / ≥365 天筛选
+    let demoFollowDays: number;
+    if (guardLevel === 1) {
+      demoFollowDays = 380 + idx * 35;
+    } else if (guardLevel === 2) {
+      demoFollowDays = 260 + idx * 24;
+    } else if (guardLevel === 3) {
+      demoFollowDays = 130 + idx * 14;
+    } else if (isFilterBot) {
+      demoFollowDays = 2 + ((idx * 3) % 12);
+    } else if (idx % 9 === 0) {
+      demoFollowDays = 370 + (idx % 80);
+    } else if (idx % 4 === 0) {
+      demoFollowDays = 95 + ((idx * 13) % 180);
+    } else if (idx % 3 === 0) {
+      demoFollowDays = 32 + ((idx * 7) % 58);
+    } else {
+      demoFollowDays = 4 + ((idx * 11) % 34);
+    }
+    const followTime = nowSec - demoFollowDays * 86400;
+
+    // 大航海默认点亮；普通粉丝团约 2/3 点亮、1/3 熄灭（含部分免去演示账号），便于直观对比点亮开关
     const medalLighted =
       guardLevel > 0
         ? true
         : medalLevel > 0
-          ? !isExemptDemo && idx % 2 === 0
+          ? idx % 3 !== 0 && idx !== 25 && idx !== 35
           : undefined;
+
     return {
       uid,
       uname,
@@ -635,7 +855,7 @@ export function buildDemoDataset(
       inFansClub: medalLevel > 0 || guardLevel > 0,
       medalLighted,
       followTime,
-      commentText: isLotteryBot
+      commentText: isFilterBot
         ? "拉低中奖率冲冲冲！"
         : mode === "video"
           ? "视频太用心了！弹幕打卡 + 评论蹭欧气喵~"
@@ -646,7 +866,7 @@ export function buildDemoDataset(
           : mode === "video"
             ? ["comments", "danmaku", "reposts", "likes", "followers"]
             : ["comments", "reposts", "likes", "followers"],
-      isAllLotteryRepost: isLotteryBot || isExemptDemo,
+      isAllLotteryRepost: isFilterBot || isExemptDemo,
     };
   });
 
@@ -667,15 +887,31 @@ export function buildDemoDataset(
     mode === "video"
       ? "【演示视频】百万像素猫猫特效制作全流程（视频评论/弹幕/转发/点赞抽奖）"
       : mode === "global"
-        ? "全局抽选 · 酪灰（针对全站舰长 / 粉丝团 / 关注粉丝直接开抽）"
+        ? "全局抽选 · 演示粉丝池（针对全站大航海 / 粉丝团 / 关注粉丝直接开抽）"
         : "【猫猫互动福利】感谢大家一直以来的陪伴！关注 + 转发本条动态，揪几位幸运小伙伴送出神秘周边礼盒喵~";
 
   const cacheKey =
     mode === "video"
-      ? `video:${targetId}`
+      ? `video:${safeTargetId}`
       : mode === "global"
-        ? `global:${targetId}`
-        : `dynamic:${targetId}`;
+        ? `global:${safeTargetId}`
+        : `dynamic:${safeTargetId}`;
+
+  const demoUpMid = mode === "global" ? safeTargetId : "1xxxx1";
+  const ownerSelfItem: BiliUserItem = {
+    uid: demoUpMid,
+    uname: "酪灰（UP 主本人）",
+    avatar: "",
+    level: 6,
+    guardLevel: 0,
+    medalLevel: 0,
+    medalName: "",
+    commentText: "谢谢大家支持！UP 主自己也来凑个热闹喵~",
+  };
+  const interactionItemsWithOwner: BiliUserItem[] = [
+    ownerSelfItem,
+    ...userItems,
+  ];
 
   const payload: CollectResponsePayload = {
     opusId: cacheKey,
@@ -683,9 +919,9 @@ export function buildDemoDataset(
     detail: {
       sourceType: mode,
       targetKey: cacheKey,
-      opusId: mode === "dynamic" ? targetId : cacheKey,
-      bvid: mode === "video" ? targetId : undefined,
-      upMid: mode === "global" ? targetId : "433307",
+      opusId: mode === "dynamic" ? safeTargetId : cacheKey,
+      bvid: mode === "video" ? safeTargetId : undefined,
+      upMid: demoUpMid,
       upName:
         mode === "video"
           ? "酪灰 · 演示视频"
@@ -693,25 +929,42 @@ export function buildDemoDataset(
             ? "酪灰 · 全局粉丝池"
             : "酪灰 · 演示动态",
       upAvatar: "",
-      roomId: 22334455,
-      commentOid: targetId,
+      roomId: null,
+      commentOid: safeTargetId,
       commentType: mode === "video" ? 1 : 11,
       textSnippet: modeTitle,
-      publishTime: Math.floor(now / 1000) - 86400,
+      publishTime: nowSec - 86400,
       stats: {
-        commentCount: userItems.length,
-        forwardCount: userItems.length,
-        likeCount: userItems.length + 18,
-        danmakuCount: mode === "video" ? userItems.length : undefined,
+        commentCount: interactionItemsWithOwner.length,
+        forwardCount: interactionItemsWithOwner.length,
+        likeCount: interactionItemsWithOwner.length + 36,
+        danmakuCount:
+          mode === "video" ? interactionItemsWithOwner.length : undefined,
         followerCount: mode === "global" ? 12800 : undefined,
       },
       isCookieOwnerUp: true,
     },
     dimensions: {
-      comments: { users: userItems, fetchedAt: now, truncated: false },
-      danmaku: { users: userItems, fetchedAt: now, truncated: false },
-      reposts: { users: userItems, fetchedAt: now, truncated: false },
-      likes: { users: userItems, fetchedAt: now, truncated: false },
+      comments: {
+        users: interactionItemsWithOwner,
+        fetchedAt: now,
+        truncated: false,
+      },
+      danmaku: {
+        users: interactionItemsWithOwner,
+        fetchedAt: now,
+        truncated: false,
+      },
+      reposts: {
+        users: interactionItemsWithOwner,
+        fetchedAt: now,
+        truncated: false,
+      },
+      likes: {
+        users: interactionItemsWithOwner,
+        fetchedAt: now,
+        truncated: false,
+      },
       followers: { users: userItems, fetchedAt: now, truncated: false },
       guards: {
         users: userItems.filter((u) => (u.guardLevel ?? 0) > 0),
@@ -727,7 +980,7 @@ export function buildDemoDataset(
       },
     },
     warnings: [
-      `当前为本地演示模式（${mode === "video" ? "视频抽选" : mode === "global" ? "全局抽选" : "动态抽选"} · 36 位模拟参与者，含舰长与不同等级粉丝团成员）。`,
+      `当前为本地演示模式（${mode === "video" ? "视频抽选" : mode === "global" ? "全局抽选" : "动态抽选"} · ${candidates.length} 位模拟参与者，含总督/提督/舰长、点亮与熄灭粉丝团、不同关注时长及待过滤账号）。`,
     ],
   };
 

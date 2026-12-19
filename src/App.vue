@@ -28,6 +28,8 @@ import {
   Download,
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
+  X,
   Loader2,
   RefreshCw,
   Play,
@@ -293,6 +295,7 @@ const requirements = ref<RequirementSelection>({
   fansClub: false,
   fansClubMinLevel: null,
   fansClubRequireLighted: false,
+  includeUpOwner: false,
 });
 
 // 切换模式时保证至少有一项适合当前模式的默认勾选，避免切到视频/全局后处于空选态
@@ -419,6 +422,32 @@ const errorBanner = ref("");
 const cacheNotice = ref("");
 let activeAbortController: AbortController | null = null;
 
+interface OwnerMismatchPrompt {
+  sourceMode: LotterySourceMode;
+  targetLabel: string;
+  targetTitle: string;
+  targetUpMid: string;
+  targetUpName: string;
+  targetUpAvatar: string;
+  loginUid: string;
+  loginUname: string;
+  isLoggedIn: boolean;
+  ignoreCache: boolean;
+}
+
+const ownerMismatchPrompt = ref<OwnerMismatchPrompt | null>(null);
+
+const handleCancelOwnerMismatch = () => {
+  ownerMismatchPrompt.value = null;
+};
+
+const handleConfirmOwnerMismatch = () => {
+  const prompt = ownerMismatchPrompt.value;
+  if (!prompt) return;
+  ownerMismatchPrompt.value = null;
+  void handleStartCollect(prompt.ignoreCache, true);
+};
+
 // 过滤审核弹窗状态
 const showReviewModal = ref(false);
 const pendingDetail = ref<DynamicMeta | null>(null);
@@ -463,8 +492,12 @@ const handleCancelCollect = () => {
  * 4. 本机富化过滤字段（免去条件命中者跳过查询）+ 执行过滤与免去规则；
  * 5. 弹出审核确认窗口。
  */
-const handleStartCollect = async (ignoreCache = false) => {
+const handleStartCollect = async (
+  ignoreCache = false,
+  skipOwnerConfirm = false,
+) => {
   errorBanner.value = "";
+  ownerMismatchPrompt.value = null;
   const mode = sourceMode.value;
   let cacheKey = currentTargetCacheKey.value;
 
@@ -563,14 +596,122 @@ const handleStartCollect = async (ignoreCache = false) => {
   pendingIsDemo.value = false;
   progressInfo.value = {
     stage: "detail",
-    message: ignoreCache
-      ? "正在忽略缓存，准备重新拉取全部数据..."
-      : "正在检查本地 1 小时缓存...",
+    message: skipOwnerConfirm
+      ? ignoreCache
+        ? "正在忽略缓存，准备重新拉取全部数据..."
+        : "正在检查本地 1 小时缓存..."
+      : "正在核验当前登录 B 站账号与目标内容归属...",
     current: 0,
   };
   activeAbortController = new AbortController();
 
   try {
+    // 发起正常规则拉取前：无论哪个源，先核验目标内容是否属于当前登录 B 站 ID 本人，否则弹窗提醒「取消 / 继续」
+    if (!skipOwnerConfirm) {
+      let currentLogin: BiliAuthStatus | null = authStatus.value;
+      if (
+        hasActiveCookie.value &&
+        bridgeV3Ready.value &&
+        currentOriginAllowed.value &&
+        (!currentLogin || !currentLogin.isLogin || !currentLogin.uid)
+      ) {
+        try {
+          currentLogin = await checkLocalBiliAuth(activeAuth.value);
+          authStatus.value = currentLogin;
+        } catch {
+          currentLogin = null;
+        }
+      } else if (!hasActiveCookie.value) {
+        currentLogin = null;
+      }
+
+      if (activeAbortController.signal.aborted) {
+        return;
+      }
+
+      let targetDetail: DynamicMeta | null =
+        !ignoreCache && existingCache?.detail?.upMid
+          ? existingCache.detail
+          : null;
+
+      if (!targetDetail) {
+        if (mode === "dynamic") {
+          const preview = await collectDynamicViaBridge({
+            opusId: parsedOpusId.value!,
+            dimensions: [],
+            auth: activeAuth.value,
+            signal: activeAbortController.signal,
+            onProgress: (ev) => {
+              progressInfo.value = ev;
+            },
+          });
+          targetDetail = preview.detail;
+        } else if (mode === "video") {
+          const preview = await collectVideoViaBridge({
+            bvid: parsedVideo.value?.bvid,
+            aid: parsedVideo.value?.aid,
+            dimensions: [],
+            auth: activeAuth.value,
+            signal: activeAbortController.signal,
+            onProgress: (ev) => {
+              progressInfo.value = ev;
+            },
+          });
+          targetDetail = preview.detail;
+        } else if (currentLogin?.isLogin && currentLogin.uid) {
+          targetDetail = {
+            sourceType: "global",
+            targetKey: `global:${currentLogin.uid}`,
+            opusId: `global:${currentLogin.uid}`,
+            upMid: currentLogin.uid,
+            upName: currentLogin.uname || `UID_${currentLogin.uid}`,
+            upAvatar: currentLogin.face || "",
+            roomId: null,
+            commentOid: "",
+            commentType: 0,
+            textSnippet: `全局抽选 · ${currentLogin.uname || `UID_${currentLogin.uid}`}`,
+            publishTime: null,
+            stats: { commentCount: 0, forwardCount: 0, likeCount: 0 },
+            isCookieOwnerUp: true,
+          };
+        }
+      }
+
+      if (activeAbortController.signal.aborted) {
+        return;
+      }
+
+      const targetUpMid = String(targetDetail?.upMid || "").trim();
+      const loginUid =
+        currentLogin?.isLogin && currentLogin.uid
+          ? String(currentLogin.uid).trim()
+          : "";
+      const isOwnContent = Boolean(
+        loginUid && targetUpMid && loginUid === targetUpMid,
+      );
+
+      if (!isOwnContent) {
+        const targetLabel =
+          mode === "video"
+            ? `视频 ${targetDetail?.bvid || parsedVideo.value?.displayLabel || ""}`
+            : mode === "global"
+              ? `全局粉丝池 · UID ${targetUpMid || "未知"}`
+              : `动态 Opus ${parsedOpusId.value || targetDetail?.opusId || ""}`;
+        ownerMismatchPrompt.value = {
+          sourceMode: mode,
+          targetLabel,
+          targetTitle: targetDetail?.textSnippet || "",
+          targetUpMid: targetUpMid || "未知",
+          targetUpName: targetDetail?.upName || `UID_${targetUpMid || "未知"}`,
+          targetUpAvatar: targetDetail?.upAvatar || "",
+          loginUid,
+          loginUname: currentLogin?.uname || "",
+          isLoggedIn: Boolean(loginUid),
+          ignoreCache,
+        };
+        return;
+      }
+    }
     let activeCache: CachedDynamicRecord;
     let collectWarnings: string[] = [];
     let usedDynamicCache = false;
@@ -764,7 +905,7 @@ const handleStartCollect = async (ignoreCache = false) => {
       }
     }
 
-    // 按多选参与要求求交集（同步应用粉丝团最低等级/点亮状态与关注满 N 天要求）
+    // 按多选参与要求求交集（同步应用粉丝团最低等级/点亮状态、关注满 N 天与 UP 主本人参与规则）
     const activeFollowersMinDays = requirements.value.followers
       ? normalizedFollowersMinDays.value
       : null;
@@ -776,6 +917,7 @@ const handleStartCollect = async (ignoreCache = false) => {
         ? requirements.value.fansClubRequireLighted
         : false,
       followersMinDays: activeFollowersMinDays,
+      includeUpOwner: requirements.value.includeUpOwner,
     });
 
     // 非本人 UP 且开启了「关注」且粉丝列表被 B 站截断前 100 时，补充核查候选人公开关注列表（正负结果缓存 1 小时）
@@ -797,11 +939,15 @@ const handleStartCollect = async (ignoreCache = false) => {
             fansClubRequireLighted: requirements.value.fansClub
               ? requirements.value.fansClubRequireLighted
               : false,
+            includeUpOwner: false,
           },
         );
         const alreadyFollowed = new Set(basePool.map((u) => u.uid));
         const toSupplement = nonFollowerPool.filter(
-          (u) => !alreadyFollowed.has(u.uid),
+          (u) =>
+            !alreadyFollowed.has(u.uid) &&
+            u.uid !== mergedPayload.detail.upMid &&
+            !u.isUpOwnerSelf,
         );
         if (toSupplement.length > 0) {
           const nowSec = Math.floor(Date.now() / 1000);
@@ -904,46 +1050,50 @@ const handleReloadIgnoreCache = () => {
   void handleStartCollect(true);
 };
 
-/** 本地一键演示模式（适配当前所选的动态 / 视频 / 全局三种模式） */
+/** 本地一键演示模式（适配当前所选的动态 / 视频 / 全局三种模式，不改写用户输入框） */
 const handleRunDemoMode = () => {
   errorBanner.value = "";
   const mode = sourceMode.value;
-  let targetId = "1280410466309373954";
-
-  if (mode === "dynamic") {
-    targetId = parsedOpusId.value || "1280410466309373954";
-    opusInput.value = `https://www.bilibili.com/opus/${targetId}?spm_id_from=333.1387.0.0`;
-  } else if (mode === "video") {
-    targetId = parsedVideo.value?.bvid || "BV1xx411c7mD";
-    videoInput.value = `https://www.bilibili.com/video/${targetId}`;
-  } else {
-    targetId = authStatus.value?.uid || "433307";
-  }
+  const targetId =
+    mode === "video"
+      ? "BV1xxxxxxxxx"
+      : mode === "global"
+        ? "1xxxx1"
+        : "1xxxxxx1";
 
   const { payload, candidates } = buildDemoDataset(mode, targetId);
+  const demoByUid = new Map(candidates.map((c) => [c.uid, c]));
+  const reqDims = requiredDims.value;
+  const effectiveDemoDims: FetchDimension[] =
+    reqDims.length > 0
+      ? reqDims
+      : mode === "global"
+        ? ["followers"]
+        : ["reposts"];
 
-  let demoPool = candidates;
-  if (requirements.value.followers && normalizedFollowersMinDays.value) {
-    const minDays = normalizedFollowersMinDays.value;
-    const nowSec = Math.floor(Date.now() / 1000);
-    demoPool = demoPool.filter(
-      (c) =>
-        typeof c.followTime === "number" &&
-        nowSec - c.followTime >= minDays * 86400,
-    );
-  }
-  if (requirements.value.guards) {
-    demoPool = demoPool.filter((c) => c.guardLevel > 0);
-  } else if (requirements.value.fansClub) {
-    const minLv = normalizedFansClubMinLevel.value;
-    const reqLit = requirements.value.fansClubRequireLighted;
-    demoPool = demoPool.filter(
-      (c) =>
-        (c.inFansClub || c.medalLevel > 0 || c.guardLevel > 0) &&
-        (minLv === null || c.medalLevel >= minLv) &&
-        (!reqLit || c.medalLighted === true || c.guardLevel > 0),
-    );
-  }
+  const rawDemoPool = buildIntersectionPool(payload, effectiveDemoDims, {
+    fansClubMinLevel: requirements.value.fansClub
+      ? normalizedFansClubMinLevel.value
+      : null,
+    fansClubRequireLighted: requirements.value.fansClub
+      ? requirements.value.fansClubRequireLighted
+      : false,
+    followersMinDays: requirements.value.followers
+      ? normalizedFollowersMinDays.value
+      : null,
+    includeUpOwner: requirements.value.includeUpOwner,
+  });
+
+  // 回填演示数据预设的过滤模拟字段（等级/关注数/粉丝数/纯抽奖转发标记），UP 主本人保持直通标记
+  const demoPool: CandidateProfile[] = rawDemoPool.map((u) => {
+    const preset = demoByUid.get(u.uid);
+    if (!preset) return u;
+    return {
+      ...preset,
+      badges: u.badges,
+      isUpOwnerSelf: u.isUpOwnerSelf,
+    };
+  });
 
   const { passed, filteredOut, exempted } = applyLocalFilters(
     demoPool,
@@ -1073,7 +1223,7 @@ const handleSanitizeIntInput = (
             type="button"
             @click="handleRunDemoMode"
             class="btn-ghost text-xs px-3 py-1.5 border border-[#dce6f5] dark:border-[#293855]"
-            title="使用 36 位模拟用户直接预览当前模式的过滤免去弹窗与抽选动画"
+            title="使用 120 位模拟用户直接预览当前模式的过滤免去弹窗与抽选动画"
           >
             <Play class="w-3.5 h-3.5 text-[#fb7299]" />
             <span class="hidden md:inline">演示动画</span>
@@ -1194,12 +1344,12 @@ const handleSanitizeIntInput = (
                 </h2>
                 <p class="text-[11px] text-slate-400">
                   <template v-if="sourceMode === 'dynamic'">
-                    支持粘贴纯 ID（如 1280410466309373954）或完整
-                    bilibili.com/opus/... 链接，自动提取
+                    支持粘贴纯 ID（如 1xxxxxx1）或完整
+                    bilibili.com/opus/1xxxxxx1 链接，自动提取
                   </template>
                   <template v-else-if="sourceMode === 'video'">
-                    支持 BV 号（如 BV1xx411c7mD）、av 号或完整
-                    bilibili.com/video/... 链接
+                    支持 BV 号（如 BV1xxxxxxxxx）、av 号（如 av1xxxx1）或完整
+                    bilibili.com/video/BV1xxxxxxxxx/ 链接
                   </template>
                   <template v-else>
                     无需填写 UID，直接对当前登录账号的大航海舰长 / 粉丝团 /
@@ -1242,7 +1392,9 @@ const handleSanitizeIntInput = (
             <input
               v-model="opusInput"
               type="text"
-              placeholder="例如：1280410466309373954 或 https://www.bilibili.com/opus/1280410466309373954?spm_id_from=333.1387.0.0"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="例如：1xxxxxx1 或 https://www.bilibili.com/opus/1xxxxxx1"
               class="bento-input text-sm font-mono"
             />
           </template>
@@ -1252,7 +1404,9 @@ const handleSanitizeIntInput = (
             <input
               v-model="videoInput"
               type="text"
-              placeholder="例如：BV1xx411c7mD、av170001 或 https://www.bilibili.com/video/BV1xx411c7mD/"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="例如：BV1xxxxxxxxx、av1xxxx1 或 https://www.bilibili.com/video/BV1xxxxxxxxx/"
               class="bento-input text-sm font-mono"
             />
             <div>
@@ -1272,6 +1426,8 @@ const handleSanitizeIntInput = (
                 v-if="showVideoLinkedOpus"
                 v-model="videoLinkedOpusInput"
                 type="text"
+                autocomplete="off"
+                spellcheck="false"
                 placeholder="默认自动匹配 UP 主近期空间投稿动态，若发布很久可在此粘贴关联动态 ID 或链接"
                 class="bento-input text-xs font-mono mt-2"
               />
@@ -1984,6 +2140,50 @@ const handleSanitizeIntInput = (
                 </span>
               </label>
             </div>
+
+            <!-- UP 主本人参与开关（默认忽略 UP 主自己；勾选后直通筛选池） -->
+            <label
+              class="rounded-2xl p-3.5 border transition-all select-none flex items-start gap-2.5 cursor-pointer"
+              :class="
+                requirements.includeUpOwner
+                  ? 'bg-[#eef8ff] dark:bg-sky-500/14 border-[#4f8ff7] text-slate-700 dark:text-slate-100'
+                  : 'bento-tile text-slate-600 dark:text-slate-300 hover:border-[#b9d4f7]'
+              "
+            >
+              <input
+                v-model="requirements.includeUpOwner"
+                type="checkbox"
+                class="accent-[#4f8ff7] mt-0.5 shrink-0"
+              />
+              <div class="min-w-0 flex-1 space-y-0.5">
+                <div class="flex items-center gap-2 flex-wrap">
+                  <span class="text-xs font-bold">
+                    允许 UP 主自己参与抽选
+                  </span>
+                  <span
+                    class="px-2 py-0.5 rounded-full text-[10px] font-semibold"
+                    :class="
+                      requirements.includeUpOwner
+                        ? 'bg-[#4f8ff7]/15 text-[#2e5ec4] dark:text-sky-300'
+                        : 'bg-slate-200/75 dark:bg-white/10 text-slate-500 dark:text-slate-400'
+                    "
+                  >
+                    {{
+                      requirements.includeUpOwner
+                        ? "已开启 · UP 主直通入池"
+                        : "默认忽略 UP 主自己"
+                    }}
+                  </span>
+                </div>
+                <p
+                  class="text-[10px] leading-relaxed text-slate-500 dark:text-slate-400"
+                >
+                  未勾选时默认忽略 UP 主自己；勾选后只要 UP
+                  主本人符合其余抽选参与要求（自动忽略“关注 UP
+                  主”条件），存在即直接进入最终抽选池，不经过过滤条件与免去规则。
+                </p>
+              </div>
+            </label>
           </section>
         </div>
 
@@ -2862,6 +3062,150 @@ const handleSanitizeIntInput = (
       @cancel="handleCancelReview"
       @reload="handleReloadIgnoreCache"
     />
+
+    <!-- 非当前登录 B 站账号内容提醒确认弹窗 -->
+    <teleport to="body">
+      <transition
+        enter-active-class="transition duration-200 ease-out"
+        enter-from-class="opacity-0"
+        enter-to-class="opacity-100"
+        leave-active-class="transition duration-150 ease-in"
+        leave-from-class="opacity-100"
+        leave-to-class="opacity-0"
+      >
+        <div
+          v-if="ownerMismatchPrompt"
+          class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/55 backdrop-blur-sm"
+          @click.self="handleCancelOwnerMismatch"
+        >
+          <div class="bento-card w-full max-w-lg overflow-hidden">
+            <div
+              class="px-6 py-4 border-b border-[#e3ecf9] dark:border-[#24314a] flex items-center justify-between gap-3"
+            >
+              <div class="flex items-center gap-3 min-w-0">
+                <div
+                  class="w-10 h-10 rounded-2xl bg-amber-100/90 dark:bg-amber-500/20 text-amber-600 dark:text-amber-300 flex items-center justify-center shrink-0"
+                >
+                  <AlertTriangle class="w-5 h-5" />
+                </div>
+                <div class="min-w-0">
+                  <h3
+                    class="text-base font-bold text-slate-800 dark:text-slate-100 truncate"
+                  >
+                    {{
+                      ownerMismatchPrompt.isLoggedIn
+                        ? "目标内容非当前登录账号本人发布"
+                        : "当前未登录 B 站账号"
+                    }}
+                  </h3>
+                  <p
+                    class="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5"
+                  >
+                    {{ ownerMismatchPrompt.targetLabel }}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                @click="handleCancelOwnerMismatch"
+                class="p-2 rounded-xl text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors cursor-pointer"
+                aria-label="关闭"
+              >
+                <X class="w-4 h-4" />
+              </button>
+            </div>
+
+            <div class="p-6 space-y-4 text-xs">
+              <div class="bento-tile p-3.5 space-y-2.5">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-slate-400 shrink-0">目标内容作者</span>
+                  <div class="flex items-center gap-2 min-w-0">
+                    <UserAvatar
+                      :src="ownerMismatchPrompt.targetUpAvatar"
+                      :name="ownerMismatchPrompt.targetUpName"
+                      :uid="ownerMismatchPrompt.targetUpMid"
+                      size-class="w-6 h-6 text-[10px]"
+                    />
+                    <span
+                      class="font-bold text-slate-800 dark:text-slate-100 truncate"
+                    >
+                      {{ ownerMismatchPrompt.targetUpName }}
+                    </span>
+                    <span class="font-mono text-[10px] text-slate-400 shrink-0">
+                      UID {{ ownerMismatchPrompt.targetUpMid }}
+                    </span>
+                  </div>
+                </div>
+
+                <div
+                  class="flex items-center justify-between gap-2 pt-2 border-t border-[#e3ecf9] dark:border-[#24314a]"
+                >
+                  <span class="text-slate-400 shrink-0">当前登录账号</span>
+                  <span
+                    v-if="ownerMismatchPrompt.isLoggedIn"
+                    class="font-semibold text-[#4f8ff7] truncate"
+                  >
+                    {{
+                      ownerMismatchPrompt.loginUname ||
+                      `UID_${ownerMismatchPrompt.loginUid}`
+                    }}
+                    <span class="font-mono text-[10px] opacity-75">
+                      (UID {{ ownerMismatchPrompt.loginUid }})
+                    </span>
+                  </span>
+                  <span
+                    v-else
+                    class="font-semibold text-amber-600 dark:text-amber-300"
+                  >
+                    未登录（无 Cookie 游客模式）
+                  </span>
+                </div>
+
+                <p
+                  v-if="ownerMismatchPrompt.targetTitle"
+                  class="text-[11px] text-slate-500 dark:text-slate-400 pt-2 border-t border-[#e3ecf9] dark:border-[#24314a] line-clamp-2"
+                >
+                  {{ ownerMismatchPrompt.targetTitle }}
+                </p>
+              </div>
+
+              <div
+                class="rounded-2xl p-3.5 bg-amber-50/90 dark:bg-amber-500/12 border border-amber-200/90 dark:border-amber-500/30 text-amber-800 dark:text-amber-200 leading-relaxed"
+              >
+                <template v-if="ownerMismatchPrompt.isLoggedIn">
+                  检测到该目标并非当前登录 B 站账号本人发布的内容。受 B
+                  站权限限制，非本人发布时「关注 UP
+                  主」完整粉丝核验、视频明文弹幕及视频点赞列表等功能可能受限或不完整，是否仍要继续拉取？
+                </template>
+                <template v-else>
+                  当前未启用或未检测到有效的 B
+                  站登录态，无法确认该目标是否为你本人发布的内容，且无登录态时部分互动与关注数据将受限，是否仍要继续拉取？
+                </template>
+              </div>
+            </div>
+
+            <div
+              class="px-6 py-4 border-t border-[#e3ecf9] dark:border-[#24314a] bg-[#f8fafd] dark:bg-[#101726]/70 flex items-center justify-end gap-2.5"
+            >
+              <button
+                type="button"
+                @click="handleCancelOwnerMismatch"
+                class="btn-ghost text-xs px-4 py-2.5 border border-[#dce6f5] dark:border-[#293855]"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                @click="handleConfirmOwnerMismatch"
+                class="btn-bili text-xs px-5 py-2.5"
+              >
+                继续拉取
+              </button>
+            </div>
+          </div>
+        </div>
+      </transition>
+    </teleport>
 
     <!-- 页脚 -->
     <footer

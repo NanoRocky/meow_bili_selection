@@ -476,6 +476,10 @@ export async function enrichCandidatesLocally(params: {
   let usedLocalCache = false;
 
   for (const user of cloned) {
+    // UP 主自己（用户主动勾选允许参与时）不经过过滤条件与免去规则，无需查询名片与动态
+    if (user.isUpOwnerSelf) {
+      continue;
+    }
     if (getFilterExemptionReason(user, filters)) {
       continue;
     }

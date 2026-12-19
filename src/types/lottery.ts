@@ -193,6 +193,8 @@ export interface CandidateProfile {
   isAllLotteryRepost?: boolean;
   /** 若命中过滤免去条件（舰长/粉丝团），记录豁免说明 */
   exemptReason?: string;
+  /** 是否为目标内容的 UP 主本人（用户主动勾选允许参与时标记，不经过过滤条件与免去规则） */
+  isUpOwnerSelf?: boolean;
 }
 
 /** 抽选人数模式 */
@@ -226,6 +228,8 @@ export interface RequirementSelection {
   fansClubMinLevel: number | null;
   /** 粉丝团抽选是否要求灯牌处于点亮状态（false 表示无论点亮或熄灭均算） */
   fansClubRequireLighted: boolean;
+  /** 是否允许 UP 主自己参与抽选（默认 false = 忽略 UP 主自己；勾选后不忽略，忽略关注要求且跳过过滤与免去规则） */
+  includeUpOwner: boolean;
 }
 
 /** 过滤条件配置（本机执行） */

@@ -343,6 +343,7 @@ const ratioFormulaHint = computed(() => {
                         {{ entry.user.uname }}
                       </span>
                       <a
+                        v-if="!isDemoMode && /^\d+$/.test(entry.user.uid)"
                         :href="`https://space.bilibili.com/${entry.user.uid}`"
                         target="_blank"
                         rel="noopener noreferrer"
@@ -399,6 +400,7 @@ const ratioFormulaHint = computed(() => {
                         {{ entry.user.uname }}
                       </span>
                       <a
+                        v-if="!isDemoMode && /^\d+$/.test(entry.user.uid)"
                         :href="`https://space.bilibili.com/${entry.user.uid}`"
                         target="_blank"
                         rel="noopener noreferrer"
