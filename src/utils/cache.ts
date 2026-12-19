@@ -367,7 +367,7 @@ export async function mergeCachedDynamic(
         await idbPutBatch(STORE_USER_MEDALS, Array.from(medalMap.values()));
       }
 
-      // 3. 将粉丝列表与精准核验的正负关注结果批量落盘到 userRelations
+      // 3. 将粉丝列表与精准核验的正负关注结果（含关注时间戳 mtime）批量落盘到 userRelations
       const relMap = new Map<string, CachedUserRelation>();
       for (const u of incoming.dimensions.followers?.users ?? []) {
         relMap.set(u.uid, {
@@ -375,6 +375,7 @@ export async function mergeCachedDynamic(
           upMid,
           uid: u.uid,
           followed: true,
+          ...(u.actionTime ? { followTime: u.actionTime } : {}),
           fetchedAt: now,
         });
       }
@@ -384,6 +385,7 @@ export async function mergeCachedDynamic(
           upMid,
           uid: r.uid,
           followed: r.followed,
+          ...(r.followTime ? { followTime: r.followTime } : {}),
           fetchedAt: now,
         });
       }

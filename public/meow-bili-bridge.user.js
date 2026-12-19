@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         猫猫小破站抽选助手 · 安全签名桥接脚本
 // @namespace    https://biliselection.nanorocky.top/
-// @version      1.5
+// @version      1.6
 // @description  严格绑定 biliselection.nanorocky.top，采用 ECDSA P-256 非对称验签 + 1 秒混淆时间戳 + 一次性 Nonce 防重放保护；全量直连 B 站接口（支持动态 / 视频 / 全局抽选与无感浏览器登录态），零后端、Cookie 永不外传
 // @author       NanoRocky
 // @license      AGPL-3.0-only
@@ -1266,13 +1266,18 @@
             const beRel = relEnv?.data?.be_relation || {};
             const attr = Number(beRel.attribute || 0);
             const followed = attr === 2 || attr === 6;
-            checkedRelations.push({ uid, followed });
+            const mtime = Number(beRel.mtime || 0) || 0;
+            checkedRelations.push({
+              uid,
+              followed,
+              ...(followed && mtime > 0 ? { followTime: mtime } : {}),
+            });
             if (followed) {
               userMap.set(uid, {
                 uid,
                 uname: `UID_${uid}`,
                 avatar: "",
-                actionTime: Number(beRel.mtime || 0) || undefined,
+                actionTime: mtime || undefined,
               });
             }
           }
@@ -2369,8 +2374,10 @@
       if (json?.code !== 0) return { status: "unknown" };
       const list = Array.isArray(json?.data?.list) ? json.data.list : [];
       const totalFollowings = Number(json?.data?.total || 0);
-      if (list.some((u) => String(u?.mid) === cleanUp)) {
-        return { status: "followed" };
+      const matchedUp = list.find((u) => String(u?.mid) === cleanUp);
+      if (matchedUp) {
+        const mtime = Number(matchedUp?.mtime || 0) || undefined;
+        return { status: "followed", ...(mtime ? { followTime: mtime } : {}) };
       }
       seenCount += list.length;
       if (list.length < 50) {

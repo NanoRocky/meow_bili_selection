@@ -310,13 +310,14 @@ export function secureSample<T>(list: readonly T[], count: number): T[] {
   return copy.slice(0, target);
 }
 
-/** 将多维度拉取结果按“多选交集”规则合并成候选人清单（支持粉丝团最低等级与点亮状态限制） */
+/** 将多维度拉取结果按“多选交集”规则合并成候选人清单（支持粉丝团最低等级/点亮状态与关注满 N 天限制） */
 export function buildIntersectionPool(
   payload: CollectResponsePayload,
   requiredDims: FetchDimension[],
   options?: {
     fansClubMinLevel?: number | null;
     fansClubRequireLighted?: boolean;
+    followersMinDays?: number | null;
   },
 ): CandidateProfile[] {
   if (requiredDims.length === 0) return [];
@@ -382,6 +383,8 @@ export function buildIntersectionPool(
   if (!seedMap) return [];
 
   const minFansClubLevel = normalizePositiveInt(options?.fansClubMinLevel);
+  const minFollowDays = normalizePositiveInt(options?.followersMinDays);
+  const nowSec = Math.floor(Date.now() / 1000);
   const merged: CandidateProfile[] = [];
 
   for (const uid of seedMap.keys()) {
@@ -436,6 +439,22 @@ export function buildIntersectionPool(
       allDimMaps.get("fansClub")?.has(uid) || medalLevel > 0 || guardLevel > 0,
     );
 
+    const followerEntry =
+      uidMaps.get("followers")?.get(uid) ??
+      allDimMaps.get("followers")?.get(uid);
+    const followTime =
+      typeof followerEntry?.actionTime === "number" &&
+      followerEntry.actionTime > 0
+        ? followerEntry.actionTime
+        : null;
+
+    // 若抽选要求勾选了「关注 UP 主」并设置了关注满 N 天，按 mtime 时间戳校验
+    if (requiredDimSet.has("followers") && minFollowDays !== null) {
+      if (!followTime || nowSec - followTime < minFollowDays * 86400) {
+        continue;
+      }
+    }
+
     // 若抽选要求勾选了「粉丝团」并设置了最低等级或要求灯牌点亮，执行对应校验
     if (requiredDimSet.has("fansClub")) {
       if (minFansClubLevel !== null && medalLevel < minFansClubLevel) {
@@ -458,6 +477,7 @@ export function buildIntersectionPool(
       medalName,
       inFansClub,
       medalLighted,
+      followTime,
       commentText,
       badges,
     });
@@ -592,6 +612,9 @@ export function buildDemoDataset(
     const follower = isLotteryBot ? 1 : 12 + ((idx * 53) % 860);
     const guardLevel = idx < 6 ? 3 : 0;
     const medalLevel = isExemptDemo ? 15 : idx < 20 ? 6 + (idx % 12) : 0;
+    // 演示数据：模拟不同关注天数（3 天 ~ 400 天），方便直观体验「关注满 N 天」筛选
+    const demoFollowDays = idx < 6 ? 180 + idx * 35 : 3 + ((idx * 17) % 150);
+    const followTime = Math.floor(now / 1000) - demoFollowDays * 86400;
     // 演示数据：舰长与偶数号粉丝牌模拟已点亮，其余粉丝牌（含 idx=23）模拟已熄灭，方便直观对比开关效果
     const medalLighted =
       guardLevel > 0
@@ -611,6 +634,7 @@ export function buildDemoDataset(
       medalName: medalLevel > 0 ? "酪灰喵" : "",
       inFansClub: medalLevel > 0 || guardLevel > 0,
       medalLighted,
+      followTime,
       commentText: isLotteryBot
         ? "拉低中奖率冲冲冲！"
         : mode === "video"
@@ -635,6 +659,7 @@ export function buildDemoDataset(
     medalLevel: c.medalLevel,
     medalName: c.medalName,
     medalLighted: c.medalLighted,
+    actionTime: c.followTime ?? undefined,
     commentText: c.commentText,
   }));
 

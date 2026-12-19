@@ -96,12 +96,14 @@ export interface CachedUserMedal {
   fetchedAt: number;
 }
 
-/** 单个候选人对指定 UP 主的关注核验结论（同时缓存“已关注”与“未关注”） */
+/** 单个候选人对指定 UP 主的关注核验结论（同时缓存“已关注 + 关注时间戳”与“未关注”） */
 export interface CachedUserRelation {
   key: string; // `${upMid}:${uid}`
   upMid: string;
   uid: string;
   followed: boolean;
+  /** 关注时间（Unix 秒级时间戳 mtime，用于「关注满 N 天」判断） */
+  followTime?: number;
   fetchedAt: number;
 }
 
@@ -125,6 +127,7 @@ export interface CollectResponsePayload {
   checkedRelations?: Array<{
     uid: string;
     followed: boolean;
+    followTime?: number;
   }>;
 }
 
@@ -180,6 +183,8 @@ export interface CandidateProfile {
   inFansClub?: boolean;
   /** 粉丝团灯牌是否处于点亮状态（true=已点亮，false=已熄灭，undefined=未返回） */
   medalLighted?: boolean;
+  /** 关注该 UP 主的时间（Unix 秒级时间戳 mtime，若未知为 null/undefined） */
+  followTime?: number | null;
   commentText: string;
   /** 命中的互动/身份标签 */
   badges: FetchDimension[];
@@ -209,6 +214,8 @@ export interface WinnerCountRule {
 /** 参与要求勾选（多选交集） */
 export interface RequirementSelection {
   followers: boolean;
+  /** 关注 UP 主最短天数门槛（null 或 <= 0 表示不限，正整数表示要求已关注满 N 天） */
+  followersMinDays: number | null;
   comments: boolean;
   danmaku: boolean;
   reposts: boolean;

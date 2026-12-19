@@ -221,7 +221,7 @@ export async function collectGlobalViaBridge(params: {
   );
 }
 
-/** 非本人 UP 场景下补充核验候选人公开关注列表（带 1 小时正负结果缓存） */
+/** 非本人 UP 场景下补充核验候选人公开关注列表（带 1 小时正负结果与关注时间缓存） */
 export async function checkCandidateFollowsViaBridge(
   uid: string,
   targetUpMid: string,
@@ -229,6 +229,7 @@ export async function checkCandidateFollowsViaBridge(
   ignoreCache = false,
 ): Promise<{
   status: "followed" | "not_followed" | "private" | "unknown";
+  followTime?: number;
   fromCache: boolean;
 }> {
   if (!ignoreCache) {
@@ -237,12 +238,14 @@ export async function checkCandidateFollowsViaBridge(
     if (hit) {
       return {
         status: hit.followed ? "followed" : "not_followed",
+        followTime: hit.followTime,
         fromCache: true,
       };
     }
   }
   const res = await invokeSignedBridge<{
     status: "followed" | "not_followed" | "private" | "unknown";
+    followTime?: number;
   }>("checkCandidateFollowsUp", {
     uid,
     targetUpMid,
@@ -254,6 +257,7 @@ export async function checkCandidateFollowsViaBridge(
       upMid: targetUpMid,
       uid,
       followed: res.status === "followed",
+      ...(res.followTime ? { followTime: res.followTime } : {}),
       fetchedAt: Date.now(),
     });
   }

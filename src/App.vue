@@ -284,6 +284,7 @@ const winnerRule = ref<WinnerCountRule>({
 // ===== 第 3 步：抽选参与要求 =====
 const requirements = ref<RequirementSelection>({
   followers: true,
+  followersMinDays: null,
   comments: false,
   danmaku: false,
   reposts: true,
@@ -397,6 +398,10 @@ const DIM_LABELS: Record<FetchDimension, string> = {
   guards: "大航海舰长",
   fansClub: "粉丝团",
 };
+
+const normalizedFollowersMinDays = computed(() =>
+  normalizePositiveInt(requirements.value.followersMinDays),
+);
 
 const normalizedFansClubMinLevel = computed(() =>
   normalizePositiveInt(requirements.value.fansClubMinLevel),
@@ -709,7 +714,60 @@ const handleStartCollect = async (ignoreCache = false) => {
       }
     }
 
-    // 按多选参与要求求交集（同步应用粉丝团最低等级与灯牌点亮要求）
+    // 若开启了「关注」，把本地 userRelations 中已缓存的关注正结果（含 mtime）回填至 followers 维度
+    if (
+      reqDims.includes("followers") &&
+      !ignoreCache &&
+      mergedPayload.detail.upMid &&
+      mode !== "global"
+    ) {
+      const candidateForRel = new Set<string>();
+      for (const dim of ["comments", "danmaku", "reposts", "likes"] as const) {
+        for (const u of mergedPayload.dimensions[dim]?.users ?? []) {
+          candidateForRel.add(u.uid);
+        }
+      }
+      if (candidateForRel.size > 0) {
+        const cachedRels = await getCachedUserRelationsMap(
+          mergedPayload.detail.upMid,
+          Array.from(candidateForRel),
+        );
+        if (cachedRels.size > 0) {
+          const existingFollowers =
+            mergedPayload.dimensions.followers?.users ?? [];
+          const followerMap = new Map(existingFollowers.map((u) => [u.uid, u]));
+          let hydrated = false;
+          for (const [uid, rel] of cachedRels) {
+            if (!rel.followed) continue;
+            const prev = followerMap.get(uid);
+            if (!prev) {
+              followerMap.set(uid, {
+                uid,
+                uname: `UID_${uid}`,
+                avatar: "",
+                ...(rel.followTime ? { actionTime: rel.followTime } : {}),
+              });
+              hydrated = true;
+            } else if (!prev.actionTime && rel.followTime) {
+              followerMap.set(uid, { ...prev, actionTime: rel.followTime });
+              hydrated = true;
+            }
+          }
+          if (hydrated && mergedPayload.dimensions.followers) {
+            mergedPayload.dimensions.followers = {
+              ...mergedPayload.dimensions.followers,
+              users: Array.from(followerMap.values()),
+            };
+            usedRelationCache = true;
+          }
+        }
+      }
+    }
+
+    // 按多选参与要求求交集（同步应用粉丝团最低等级/点亮状态与关注满 N 天要求）
+    const activeFollowersMinDays = requirements.value.followers
+      ? normalizedFollowersMinDays.value
+      : null;
     let basePool = buildIntersectionPool(mergedPayload, reqDims, {
       fansClubMinLevel: requirements.value.fansClub
         ? normalizedFansClubMinLevel.value
@@ -717,6 +775,7 @@ const handleStartCollect = async (ignoreCache = false) => {
       fansClubRequireLighted: requirements.value.fansClub
         ? requirements.value.fansClubRequireLighted
         : false,
+      followersMinDays: activeFollowersMinDays,
     });
 
     // 非本人 UP 且开启了「关注」且粉丝列表被 B 站截断前 100 时，补充核查候选人公开关注列表（正负结果缓存 1 小时）
@@ -745,6 +804,7 @@ const handleStartCollect = async (ignoreCache = false) => {
           (u) => !alreadyFollowed.has(u.uid),
         );
         if (toSupplement.length > 0) {
+          const nowSec = Math.floor(Date.now() / 1000);
           let checked = 0;
           for (const candidate of toSupplement) {
             if (activeAbortController.signal.aborted) break;
@@ -767,10 +827,19 @@ const handleStartCollect = async (ignoreCache = false) => {
                 };
               }
               if (res.status === "followed") {
-                basePool.push({
-                  ...candidate,
-                  badges: [...candidate.badges, "followers"],
-                });
+                const followTs = res.followTime ?? null;
+                const meetsDays =
+                  activeFollowersMinDays === null ||
+                  (followTs !== null &&
+                    followTs > 0 &&
+                    nowSec - followTs >= activeFollowersMinDays * 86400);
+                if (meetsDays) {
+                  basePool.push({
+                    ...candidate,
+                    followTime: followTs,
+                    badges: [...candidate.badges, "followers"],
+                  });
+                }
               }
             } catch {
               // 忽略单人补充异常
@@ -854,12 +923,21 @@ const handleRunDemoMode = () => {
   const { payload, candidates } = buildDemoDataset(mode, targetId);
 
   let demoPool = candidates;
+  if (requirements.value.followers && normalizedFollowersMinDays.value) {
+    const minDays = normalizedFollowersMinDays.value;
+    const nowSec = Math.floor(Date.now() / 1000);
+    demoPool = demoPool.filter(
+      (c) =>
+        typeof c.followTime === "number" &&
+        nowSec - c.followTime >= minDays * 86400,
+    );
+  }
   if (requirements.value.guards) {
-    demoPool = candidates.filter((c) => c.guardLevel > 0);
+    demoPool = demoPool.filter((c) => c.guardLevel > 0);
   } else if (requirements.value.fansClub) {
     const minLv = normalizedFansClubMinLevel.value;
     const reqLit = requirements.value.fansClubRequireLighted;
-    demoPool = candidates.filter(
+    demoPool = demoPool.filter(
       (c) =>
         (c.inFansClub || c.medalLevel > 0 || c.guardLevel > 0) &&
         (minLv === null || c.medalLevel >= minLv) &&
@@ -897,10 +975,16 @@ const handleCancelReview = () => {
 };
 
 const handleSanitizeIntInput = (
-  target: "reqFansClub" | "exemptFansClub",
+  target: "reqFansClub" | "exemptFansClub" | "reqFollowersDays",
   raw: string,
 ) => {
   const digits = raw.replace(/[^\d]/g, "");
+  if (target === "reqFollowersDays") {
+    requirements.value.followersMinDays = digits
+      ? Math.min(3650, Math.max(1, parseInt(digits, 10)))
+      : null;
+    return;
+  }
   const num = digits ? Math.min(40, Math.max(1, parseInt(digits, 10))) : null;
   if (target === "reqFansClub") {
     requirements.value.fansClubMinLevel = num;
@@ -1543,9 +1627,11 @@ const handleSanitizeIntInput = (
                   </div>
                   <div class="text-[9px] opacity-70 leading-tight mt-0.5">
                     {{
-                      sourceMode === "global"
-                        ? "需 Cookie"
-                        : "需 Cookie · 本人最准"
+                      requirements.followers && normalizedFollowersMinDays
+                        ? `满 ${normalizedFollowersMinDays} 天${sourceMode === "global" ? "" : " · 本人最准"}`
+                        : sourceMode === "global"
+                          ? "需 Cookie"
+                          : "需 Cookie · 本人最准"
                     }}
                   </div>
                 </div>
@@ -1755,6 +1841,72 @@ const handleSanitizeIntInput = (
                 >的完整精准核验仅对<strong>本人发布的视频</strong>才能正常工作（非本人账号无法读取他人视频的弹幕发送者与点赞列表）；评论
                 / 转发 / 舰长 / 粉丝团不限本人。
               </span>
+            </div>
+
+            <!-- 抽选条件的关注时长门槛子配置 -->
+            <div
+              v-if="requirements.followers"
+              class="rounded-2xl p-3.5 bg-[#fff4f8] dark:bg-[#fb7299]/10 border border-[#f8cbd9] dark:border-[#fb7299]/30 space-y-2"
+            >
+              <div class="flex items-center justify-between gap-3 flex-wrap">
+                <div class="flex items-center gap-2 text-xs">
+                  <Users class="w-3.5 h-3.5 text-[#fb7299] shrink-0" />
+                  <span class="font-bold text-[#d94672] dark:text-[#ff98b6]">
+                    关注时长门槛：
+                  </span>
+                  <span class="text-slate-500 dark:text-slate-400">满</span>
+                  <input
+                    :value="requirements.followersMinDays ?? ''"
+                    @input="
+                      handleSanitizeIntInput(
+                        'reqFollowersDays',
+                        ($event.target as HTMLInputElement).value,
+                      )
+                    "
+                    type="number"
+                    min="1"
+                    max="3650"
+                    step="1"
+                    placeholder="不限"
+                    class="bento-input w-20 py-1 text-center text-xs font-bold tabular-nums"
+                  />
+                  <span class="text-[11px] text-slate-500 dark:text-slate-400">
+                    天（留空不限）
+                  </span>
+                </div>
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  <button
+                    type="button"
+                    @click="requirements.followersMinDays = null"
+                    class="px-2.5 py-1 rounded-xl text-[11px] font-semibold transition-all cursor-pointer"
+                    :class="
+                      normalizedFollowersMinDays === null
+                        ? 'bg-[#fb7299] text-white shadow-sm'
+                        : 'bg-white dark:bg-[#151d2e] text-slate-600 dark:text-slate-300 border border-[#dce6f5] dark:border-[#2a3956]'
+                    "
+                  >
+                    不限
+                  </button>
+                  <button
+                    v-for="d in [7, 30, 90, 365]"
+                    :key="d"
+                    type="button"
+                    @click="requirements.followersMinDays = d"
+                    class="px-2.5 py-1 rounded-xl text-[11px] font-semibold transition-all cursor-pointer"
+                    :class="
+                      normalizedFollowersMinDays === d
+                        ? 'bg-[#fb7299] text-white shadow-sm'
+                        : 'bg-white dark:bg-[#151d2e] text-slate-600 dark:text-slate-300 border border-[#dce6f5] dark:border-[#2a3956]'
+                    "
+                  >
+                    ≥ {{ d }} 天
+                  </button>
+                </div>
+              </div>
+              <p class="text-[10px] text-slate-400 dark:text-slate-500">
+                按 B 站关注时间戳实时计算，调整天数直接复用本地 1
+                小时缓存，无需重拉接口
+              </p>
             </div>
 
             <!-- 抽选条件的粉丝团等级与点亮状态子配置 -->
