@@ -35,7 +35,7 @@ pnpm check
 
 ## 开源许可证
 
-本项目（含前端站点与配套油猴脚本）采用 **[GNU Affero General Public License v3.0 only（AGPL-3.0-only）](./LICENSE)** 开源。
+本项目（含前端站点与配套油猴脚本）采用 **[GNU Affero General Public License v3.0 only（AGPL-3.0-only）](./LICENSE)** 开源，版权声明见 [NOTICE](./NOTICE)。
 
 - 你可以自由使用、学习、修改与分发，但任何修改版本**无论是分发还是通过网络对外提供服务**，都必须以同样的 AGPL-3.0 协议向所有用户公开**完整对应源码**（AGPL 第 13 条网络条款）；
 - 衍生作品必须保留版权声明与许可证全文，并明确标注修改内容；
