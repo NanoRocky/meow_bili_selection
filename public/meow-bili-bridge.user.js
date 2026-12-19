@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         猫猫小破站抽选助手 · 安全签名桥接脚本
 // @namespace    https://biliselection.nanorocky.top/
-// @version      1.6
+// @version      1.7
 // @description  严格绑定 biliselection.nanorocky.top，采用 ECDSA P-256 非对称验签 + 1 秒混淆时间戳 + 一次性 Nonce 防重放保护；全量直连 B 站接口（支持动态 / 视频 / 全局抽选与无感浏览器登录态），零后端、Cookie 永不外传
 // @author       NanoRocky
 // @license      AGPL-3.0-only
@@ -461,7 +461,10 @@
         method: "GET",
         url,
         anonymous,
-        timeout: 18000,
+        timeout:
+          typeof options.timeout === "number" && options.timeout > 0
+            ? options.timeout
+            : 18000,
         headers: {
           Referer: referer,
           Origin: origin,
@@ -750,7 +753,7 @@
     };
   }
 
-  /** 通用动态互动拉取（点赞 + 转发双向分流，含 detail/forward 兜底） */
+  /** 通用动态互动拉取（仅转发直连 detail/forward；含点赞走 detail/reaction 并在截断时按需补拉，防重复游标与连续空页空拉） */
   async function fetchDynamicReactionsShared({
     dynamicId,
     needLikes,
@@ -763,79 +766,18 @@
   }) {
     const likesMap = new Map();
     const repostsMap = new Map();
-    let offset = "";
-    let page = 0;
     let truncated = false;
     let warning;
 
-    while (page < MAX_PAGES_PER_DIM) {
-      assertNotAborted();
-      page += 1;
-      const query = new URLSearchParams({ id: dynamicId });
-      if (offset) query.set("offset", offset);
-      const env = await gmGetJson(
-        `https://api.bilibili.com/x/polymer/web-dynamic/v1/detail/reaction?${query.toString()}`,
-        { auth, referer: `https://www.bilibili.com/opus/${dynamicId}` },
-      );
-      if (env?.code !== 0) {
-        warning = `点赞/转发列表在第 ${page} 页中断 (code=${env?.code ?? "?"}): ${env?.message || env?.msg || "接口限制"}`;
-        truncated = true;
-        break;
-      }
-      const data = env.data || {};
-      const items = Array.isArray(data.items) ? data.items : [];
-      for (const it of items) {
-        const uid = String(it?.mid || "");
-        if (!uid) continue;
-        // B 站 detail/reaction 接口返回的 action 为中文「赞了」/「转发了」，desc 为共同关注等附注
-        const rawAction = String(it?.action || "");
-        const action = rawAction.toUpperCase();
-        const desc = String(it?.desc || "");
-        const user = {
-          uid,
-          uname: String(it?.name || `UID_${uid}`),
-          avatar: normalizeAvatarUrl(it?.face),
-        };
-        const isForward =
-          rawAction.includes("转发") ||
-          action.includes("FORWARD") ||
-          action.includes("REPOST") ||
-          desc.includes("转发");
-        const isLike =
-          rawAction.includes("赞") ||
-          action.includes("LIKE") ||
-          desc.includes("赞");
-        if (needReposts && isForward && !repostsMap.has(uid)) {
-          repostsMap.set(uid, user);
-        }
-        if (needLikes && isLike && !likesMap.has(uid)) {
-          likesMap.set(uid, user);
-        }
-      }
-      onProgress?.({
-        stage: needReposts ? "reposts" : "likes",
-        message: `正在拉取互动列表（第 ${page} 页，转发 ${repostsMap.size} 人 / 点赞 ${likesMap.size} 人）`,
-        current: repostsMap.size + likesMap.size,
-        total: (forwardHint || 0) + (likeHint || 0) || undefined,
-      });
-      const nextOffset = String(data.offset || "");
-      if (!data.has_more || !nextOffset || items.length === 0) break;
-      offset = nextOffset;
-      if (page >= MAX_PAGES_PER_DIM) {
-        truncated = true;
-        warning = `互动列表达到单次翻页上限 (${MAX_PAGES_PER_DIM} 页)`;
-        break;
-      }
-      await sleepWithJitter(270);
-    }
-
-    if (
-      needReposts &&
-      (forwardHint || 0) > 0 &&
-      repostsMap.size < (forwardHint || 0)
-    ) {
+    /** 纯转发列表拉取（isSupplement=true 表示在 reaction 之后补拉） */
+    const runForwardLoop = async (isSupplement) => {
       let fOffset = "";
       let fPage = 0;
+      let stalePages = 0;
+      let reachedEnd = false;
+      let failedOnFirstPage = false;
+      const seenOffsets = new Set();
+
       while (fPage < MAX_PAGES_PER_DIM) {
         assertNotAborted();
         fPage += 1;
@@ -844,11 +786,19 @@
         try {
           const env = await gmGetJson(
             `https://api.bilibili.com/x/polymer/web-dynamic/v1/detail/forward?${query.toString()}`,
-            { auth, referer: `https://www.bilibili.com/opus/${dynamicId}` },
+            {
+              auth,
+              referer: `https://www.bilibili.com/opus/${dynamicId}`,
+              timeout: 10000,
+            },
           );
-          if (env?.code !== 0) break;
+          if (env?.code !== 0) {
+            if (fPage === 1) failedOnFirstPage = true;
+            break;
+          }
           const data = env.data || {};
           const items = Array.isArray(data.items) ? data.items : [];
+          let added = 0;
           for (const it of items) {
             const u = it?.user || {};
             const uid = String(u.mid || it?.mid || "");
@@ -858,20 +808,172 @@
               uname: String(u.name || it?.name || `UID_${uid}`),
               avatar: normalizeAvatarUrl(u.face || it?.face),
             });
+            added += 1;
           }
           onProgress?.({
             stage: "reposts",
-            message: `正在补充拉取转发列表（第 ${fPage} 页，已获取 ${repostsMap.size} 人）`,
+            message: `${isSupplement ? "正在补充拉取转发列表" : "正在拉取转发列表"}（第 ${fPage} 页，已获取 ${repostsMap.size} 人）`,
             current: repostsMap.size,
             total: forwardHint || undefined,
           });
+
           const nextOffset = String(data.offset || "");
-          if (!data.has_more || !nextOffset || items.length === 0) break;
+          if (
+            !data.has_more ||
+            !nextOffset ||
+            items.length === 0 ||
+            nextOffset === fOffset ||
+            seenOffsets.has(nextOffset)
+          ) {
+            reachedEnd = true;
+            break;
+          }
+
+          if (added === 0) {
+            stalePages += 1;
+            // 补拉阶段连续 3 页无任何新增去重用户，或纯拉取连续 6 页全为重复用户时立即熔断，避免空翻页
+            if (stalePages >= (isSupplement ? 3 : 6)) {
+              reachedEnd = true;
+              break;
+            }
+          } else {
+            stalePages = 0;
+          }
+
+          seenOffsets.add(nextOffset);
           fOffset = nextOffset;
-          await sleepWithJitter(270);
+          if (fPage >= MAX_PAGES_PER_DIM) {
+            truncated = true;
+            warning =
+              warning || `转发列表达到单次翻页上限 (${MAX_PAGES_PER_DIM} 页)`;
+            break;
+          }
+          await sleepWithJitter(240);
         } catch {
+          if (fPage === 1) failedOnFirstPage = true;
           break;
         }
+      }
+
+      return { reachedEnd, failedOnFirstPage };
+    };
+
+    // 场景 A：仅勾选「转发」未勾选「点赞」时，直连纯转发接口 detail/forward，无需先扫海量点赞
+    let needReactionFallback = needLikes;
+    if (needReposts && !needLikes) {
+      const fwdRes = await runForwardLoop(false);
+      if (fwdRes.failedOnFirstPage && repostsMap.size === 0) {
+        needReactionFallback = true;
+      }
+    }
+
+    // 场景 B：勾选了「点赞」，或纯转发首包失败需用 reaction 兜底
+    let reactionReachedEnd = false;
+    if (needReactionFallback) {
+      let offset = "";
+      let page = 0;
+      let stalePages = 0;
+      const seenOffsets = new Set();
+      const seenReactionKeys = new Set();
+
+      while (page < MAX_PAGES_PER_DIM) {
+        assertNotAborted();
+        page += 1;
+        const query = new URLSearchParams({ id: dynamicId });
+        if (offset) query.set("offset", offset);
+        const env = await gmGetJson(
+          `https://api.bilibili.com/x/polymer/web-dynamic/v1/detail/reaction?${query.toString()}`,
+          {
+            auth,
+            referer: `https://www.bilibili.com/opus/${dynamicId}`,
+            timeout: 12000,
+          },
+        );
+        if (env?.code !== 0) {
+          warning = `点赞/转发列表在第 ${page} 页中断 (code=${env?.code ?? "?"}): ${env?.message || env?.msg || "接口限制"}`;
+          truncated = true;
+          break;
+        }
+        const data = env.data || {};
+        const items = Array.isArray(data.items) ? data.items : [];
+        let freshRawItems = 0;
+        for (const it of items) {
+          const uid = String(it?.mid || "");
+          if (!uid) continue;
+          // B 站 detail/reaction 接口返回的 action 为中文「赞了」/「转发了」，desc 为共同关注等附注
+          const rawAction = String(it?.action || "");
+          const rawKey = `${uid}:${rawAction}`;
+          if (!seenReactionKeys.has(rawKey)) {
+            seenReactionKeys.add(rawKey);
+            freshRawItems += 1;
+          }
+          const action = rawAction.toUpperCase();
+          const desc = String(it?.desc || "");
+          const user = {
+            uid,
+            uname: String(it?.name || `UID_${uid}`),
+            avatar: normalizeAvatarUrl(it?.face),
+          };
+          const isForward =
+            rawAction.includes("转发") ||
+            action.includes("FORWARD") ||
+            action.includes("REPOST") ||
+            desc.includes("转发");
+          const isLike =
+            rawAction.includes("赞") ||
+            action.includes("LIKE") ||
+            desc.includes("赞");
+          if (needReposts && isForward && !repostsMap.has(uid)) {
+            repostsMap.set(uid, user);
+          }
+          if (needLikes && isLike && !likesMap.has(uid)) {
+            likesMap.set(uid, user);
+          }
+        }
+        onProgress?.({
+          stage: needReposts ? "reposts" : "likes",
+          message: `正在拉取互动列表（第 ${page} 页，转发 ${repostsMap.size} 人 / 点赞 ${likesMap.size} 人）`,
+          current: repostsMap.size + likesMap.size,
+          total: (forwardHint || 0) + (likeHint || 0) || undefined,
+        });
+        const nextOffset = String(data.offset || "");
+        if (
+          !data.has_more ||
+          !nextOffset ||
+          items.length === 0 ||
+          nextOffset === offset ||
+          seenOffsets.has(nextOffset)
+        ) {
+          reactionReachedEnd = true;
+          break;
+        }
+        if (freshRawItems === 0) {
+          stalePages += 1;
+          if (stalePages >= 4) {
+            reactionReachedEnd = true;
+            break;
+          }
+        } else {
+          stalePages = 0;
+        }
+        seenOffsets.add(nextOffset);
+        offset = nextOffset;
+        if (page >= MAX_PAGES_PER_DIM) {
+          truncated = true;
+          warning = `互动列表达到单次翻页上限 (${MAX_PAGES_PER_DIM} 页)`;
+          break;
+        }
+        await sleepWithJitter(250);
+      }
+
+      // 仅当 reaction 被截断或未拿到任何转发数据时，才用 detail/forward 补充（避免 reaction 已完整拉完后重复空翻 29 页）
+      if (
+        needReposts &&
+        (!reactionReachedEnd || repostsMap.size === 0) &&
+        (forwardHint || 0) > 0 &&
+        repostsMap.size < (forwardHint || 0)
+      ) {
+        await runForwardLoop(true);
       }
     }
 
@@ -1184,6 +1286,12 @@
     let truncated = false;
     let warning;
     const maxFansPages = isCookieOwnerUp ? 20 : 5;
+
+    onProgress?.({
+      stage: "followers",
+      message: "正在拉取 UP 主粉丝列表...",
+      current: 0,
+    });
 
     while (pn <= maxFansPages) {
       assertNotAborted();
@@ -2368,6 +2476,7 @@
         {
           auth: params?.auth,
           referer: `https://space.bilibili.com/${cleanUid}/fans/follow`,
+          timeout: 10000,
         },
       );
       if (json?.code === 22115) return { status: "private" };

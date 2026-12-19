@@ -952,45 +952,64 @@ const handleStartCollect = async (
         if (toSupplement.length > 0) {
           const nowSec = Math.floor(Date.now() / 1000);
           let checked = 0;
-          for (const candidate of toSupplement) {
-            if (activeAbortController.signal.aborted) break;
-            checked += 1;
-            try {
-              const res = await checkCandidateFollowsViaBridge(
-                candidate.uid,
-                mergedPayload.detail.upMid,
-                activeAuth.value,
-                ignoreCache,
-              );
-              if (res.fromCache) {
-                usedRelationCache = true;
-              } else {
-                progressInfo.value = {
-                  stage: "local-enrich",
-                  message: `正在补充核查候选人公开关注列表（${checked}/${toSupplement.length}）`,
-                  current: checked,
-                  total: toSupplement.length,
-                };
-              }
-              if (res.status === "followed") {
-                const followTs = res.followTime ?? null;
-                const meetsDays =
-                  activeFollowersMinDays === null ||
-                  (followTs !== null &&
-                    followTs > 0 &&
-                    nowSec - followTs >= activeFollowersMinDays * 86400);
-                if (meetsDays) {
-                  basePool.push({
-                    ...candidate,
-                    followTime: followTs,
-                    badges: [...candidate.badges, "followers"],
-                  });
+          let cursor = 0;
+          progressInfo.value = {
+            stage: "local-enrich",
+            message: `正在补充核查候选人公开关注列表（0/${toSupplement.length}）`,
+            current: 0,
+            total: toSupplement.length,
+          };
+          const supplementWorkers = Array.from(
+            { length: Math.min(2, toSupplement.length) },
+            async () => {
+              while (cursor < toSupplement.length) {
+                if (activeAbortController?.signal.aborted) return;
+                const candidate = toSupplement[cursor++];
+                try {
+                  const res = await checkCandidateFollowsViaBridge(
+                    candidate.uid,
+                    mergedPayload.detail.upMid,
+                    activeAuth.value,
+                    ignoreCache,
+                  );
+                  if (res.fromCache) {
+                    usedRelationCache = true;
+                  }
+                  if (res.status === "followed") {
+                    const followTs = res.followTime ?? null;
+                    const meetsDays =
+                      activeFollowersMinDays === null ||
+                      (followTs !== null &&
+                        followTs > 0 &&
+                        nowSec - followTs >= activeFollowersMinDays * 86400);
+                    if (meetsDays) {
+                      basePool.push({
+                        ...candidate,
+                        followTime: followTs,
+                        badges: [...candidate.badges, "followers"],
+                      });
+                    }
+                  }
+                  if (!res.fromCache) {
+                    await new Promise((r) =>
+                      setTimeout(r, 110 + Math.floor(Math.random() * 80)),
+                    );
+                  }
+                } catch {
+                  // 忽略单人补充异常
+                } finally {
+                  checked += 1;
+                  progressInfo.value = {
+                    stage: "local-enrich",
+                    message: `正在补充核查候选人公开关注列表（${checked}/${toSupplement.length}）`,
+                    current: checked,
+                    total: toSupplement.length,
+                  };
                 }
               }
-            } catch {
-              // 忽略单人补充异常
-            }
-          }
+            },
+          );
+          await Promise.all(supplementWorkers);
         }
       }
     }
