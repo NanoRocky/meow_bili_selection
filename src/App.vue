@@ -2591,13 +2591,13 @@ const handleSanitizeIntInput = (
           <!-- 未安装/需升级安全桥接的引导 -->
           <div
             v-if="!bridgeV3Ready"
-            class="rounded-2xl p-3.5 bg-amber-50/90 dark:bg-amber-500/12 border border-amber-200/90 dark:border-amber-500/30 flex items-center justify-between gap-3 flex-wrap text-xs"
+            class="rounded-2xl p-3.5 bg-amber-50/90 dark:bg-amber-500/12 border border-amber-200/90 dark:border-amber-500/30 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 text-xs overflow-hidden"
           >
             <div
-              class="flex items-center gap-2 text-amber-800 dark:text-amber-200"
+              class="flex items-start sm:items-center gap-2 text-amber-800 dark:text-amber-200 min-w-0 flex-1"
             >
-              <AlertCircle class="w-4 h-4 shrink-0" />
-              <span>
+              <AlertCircle class="w-4 h-4 shrink-0 mt-0.5 sm:mt-0" />
+              <span class="break-words leading-relaxed">
                 {{
                   bridgeVersion
                     ? `当前油猴桥接脚本为旧版 v${bridgeVersion}，请升级至 ${latestBridgeLabel} 以启用最新签名校验与缓存优化~`
@@ -2605,15 +2605,17 @@ const handleSanitizeIntInput = (
                 }}
               </span>
             </div>
-            <div class="flex items-center gap-2 flex-wrap shrink-0">
+            <div
+              class="flex items-center gap-2 flex-wrap w-full sm:w-auto max-w-full"
+            >
               <a
                 :href="BRIDGE_GREASYFORK_URL"
                 target="_blank"
                 rel="noopener noreferrer"
-                class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-[11px] font-bold bg-amber-500 text-white hover:brightness-105 transition-all"
+                class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-[11px] font-bold bg-amber-500 text-white hover:brightness-105 transition-all whitespace-nowrap max-w-full"
                 title="前往 GreasyFork 脚本页安装（支持自动更新与版本记录）"
               >
-                <Download class="w-3.5 h-3.5" />
+                <Download class="w-3.5 h-3.5 shrink-0" />
                 <span>{{
                   bridgeVersion
                     ? `立即升级至 ${latestBridgeLabel}`
@@ -2624,21 +2626,21 @@ const handleSanitizeIntInput = (
                 :href="BRIDGE_GITHUB_RAW_URL"
                 target="_blank"
                 rel="noopener noreferrer"
-                class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-bold bg-white/90 dark:bg-[#1a2439] text-amber-800 dark:text-amber-200 border border-amber-300/80 dark:border-amber-500/40 hover:border-amber-500 transition-all"
+                class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-bold bg-white/90 dark:bg-[#1a2439] text-amber-800 dark:text-amber-200 border border-amber-300/80 dark:border-amber-500/40 hover:border-amber-500 transition-all whitespace-nowrap max-w-full"
                 title="经 GitHub Raw 源一键触发油猴安装 / 更新"
               >
-                <Download class="w-3.5 h-3.5" />
+                <Download class="w-3.5 h-3.5 shrink-0" />
                 <span>GitHub 安装源</span>
               </a>
               <a
                 :href="BRIDGE_GITHUB_BLOB_URL"
                 target="_blank"
                 rel="noopener noreferrer"
-                class="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:underline"
+                class="inline-flex items-center gap-1 px-1 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:underline whitespace-nowrap"
                 title="在 GitHub 上审阅完整脚本源码"
               >
                 <span>查看源码</span>
-                <ExternalLink class="w-3 h-3" />
+                <ExternalLink class="w-3 h-3 shrink-0" />
               </a>
             </div>
           </div>
@@ -2646,7 +2648,7 @@ const handleSanitizeIntInput = (
           <!-- 已就绪时的备用安装源与源码审阅入口 -->
           <div
             v-else
-            class="flex items-center justify-end gap-3 flex-wrap text-[11px] text-slate-400 dark:text-slate-500"
+            class="flex items-center justify-start sm:justify-end gap-x-3 gap-y-1.5 flex-wrap text-[11px] text-slate-400 dark:text-slate-500"
           >
             <span>
               安全桥接 v{{ bridgeVersion }} 已就绪{{

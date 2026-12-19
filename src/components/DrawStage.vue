@@ -864,7 +864,7 @@ function handleExportJson() {
         </div>
       </div>
 
-      <div class="flex items-center gap-2 shrink-0 flex-wrap">
+      <div class="flex items-center gap-2 md:shrink-0 flex-wrap max-w-full">
         <button
           type="button"
           :disabled="isAnimating"
