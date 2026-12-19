@@ -1,0 +1,2661 @@
+<script setup lang="ts">
+/**
+ * ============================================================================
+ * 猫猫 B 站抽奖助手 · 主应用 (100% 纯静态零后端 · 非对称签名本机直连)
+ * ============================================================================
+ * 【安全与功能架构】
+ * - 生产域严格绑定 https://biliselection.nanorocky.top，前端与油猴插件 v1.2 采用
+ *   ECDSA P-256 非对称验签 + 1 秒混淆时间戳 + 一次性 Nonce 防重放保护；
+ * - 支持三种抽选模式：动态抽选 / 视频抽选（评论/弹幕/转发/点赞/关注/舰长/粉丝团）/ 全局抽选（舰长/粉丝团/粉丝）；
+ * - 支持无感调用浏览器已登录 B 站 Cookie 开关或手动临时填写 Cookie，全部在本机直连执行；
+ * - 完整保留：动态/固定人数、抽选粉丝团等级门槛、本地过滤 + 舰长/粉丝团免去条件、1 小时缓存与一键「重新载入」。
+ */
+import { ref, computed, watch, onMounted, onBeforeUnmount } from "vue";
+import {
+  Sparkles,
+  Sun,
+  Moon,
+  Link2,
+  Users,
+  MessageSquare,
+  MessageCircle,
+  Repeat2,
+  ThumbsUp,
+  Anchor,
+  Heart,
+  SlidersHorizontal,
+  Trash2,
+  Download,
+  CheckCircle2,
+  AlertCircle,
+  Loader2,
+  RefreshCw,
+  Play,
+  Plug,
+  Database,
+  ShieldCheck,
+  KeyRound,
+  Eye,
+  EyeOff,
+  ChevronDown,
+  ChevronUp,
+  ExternalLink,
+  Lock,
+  Film,
+  Globe,
+  FileText,
+  UserCheck,
+} from "@lucide/vue";
+import type {
+  BiliAuthStatus,
+  CandidateProfile,
+  CollectProgressEvent,
+  CollectResponsePayload,
+  DynamicMeta,
+  ExemptedEntry,
+  FetchDimension,
+  FilterConfig,
+  FilteredOutEntry,
+  LocalAuthConfig,
+  LotterySourceMode,
+  RequirementSelection,
+  WinnerCountRule,
+} from "./types/lottery";
+import {
+  applyLocalFilters,
+  buildDemoDataset,
+  buildIntersectionPool,
+  computeWinnerCount,
+  extractOpusId,
+  extractVideoTarget,
+  getAllNeededDimensions,
+  getRequiredDimensions,
+  hasActiveLocalFilters,
+  normalizePositiveInt,
+} from "./utils/opus";
+import {
+  clearAllLocalCache,
+  findMissingDimensions,
+  getCachedDynamic,
+  getCachedUserMedalsMap,
+  getCachedUserRelationsMap,
+  getCacheRemainingMinutes,
+  mergeCachedDynamic,
+  type CachedDynamicRecord,
+} from "./utils/cache";
+import {
+  checkCandidateFollowsViaBridge,
+  checkLocalBiliAuth,
+  collectDynamicViaBridge,
+  collectGlobalViaBridge,
+  collectVideoViaBridge,
+  enrichCandidatesLocally,
+  getBiliBridge,
+  isBridgeV3Ready,
+  syncMedalCacheIntoPayload,
+} from "./utils/api";
+import {
+  BRIDGE_AUTH_SCHEME,
+  PRODUCTION_BRIDGE_ORIGIN,
+  isAllowedBridgeOrigin,
+} from "./utils/bridge-signer";
+import FilteredReviewModal from "./components/FilteredReviewModal.vue";
+import DrawStage from "./components/DrawStage.vue";
+import UserAvatar from "./components/UserAvatar.vue";
+
+// ===== 主题、域授权与安全桥接状态 =====
+const currentYear = new Date().getFullYear();
+const isDark = ref(false);
+const bridgeVersion = ref<string | null>(null);
+const bridgeV3Ready = ref(false);
+const currentOriginAllowed = ref(true);
+
+const applyTheme = () => {
+  document.documentElement.classList.toggle("dark", isDark.value);
+};
+
+const toggleTheme = () => {
+  isDark.value = !isDark.value;
+  try {
+    localStorage.setItem("meow_bili_theme", isDark.value ? "dark" : "light");
+  } catch {
+    // 忽略
+  }
+  applyTheme();
+};
+
+const detectBridge = () => {
+  const b = getBiliBridge();
+  bridgeVersion.value = b ? b.version : null;
+  bridgeV3Ready.value = isBridgeV3Ready(b);
+  if (typeof window !== "undefined") {
+    currentOriginAllowed.value = isAllowedBridgeOrigin(window.location.origin);
+  }
+};
+
+// ===== 本机 Cookie 凭证状态（绝不上传，手动输入仅留当前内存） =====
+const useBrowserCookie = ref(false);
+const manualCookie = ref("");
+const showManualCookieText = ref(false);
+const showCookieGuide = ref(false);
+const isCheckingAuth = ref(false);
+const authStatus = ref<BiliAuthStatus | null>(null);
+const authCheckError = ref("");
+
+const activeAuth = computed<LocalAuthConfig>(() => {
+  if (useBrowserCookie.value) {
+    return { mode: "browser" };
+  }
+  const manual = manualCookie.value.trim();
+  if (manual) {
+    return { mode: "manual", manualCookie: manual };
+  }
+  return { mode: "guest" };
+});
+
+const hasActiveCookie = computed(() => activeAuth.value.mode !== "guest");
+
+const verifyLocalAuth = async () => {
+  authCheckError.value = "";
+  authStatus.value = null;
+  if (!hasActiveCookie.value) return;
+  if (!bridgeV3Ready.value) {
+    authCheckError.value = bridgeVersion.value
+      ? `当前油猴脚本为旧版（v${bridgeVersion.value}），请先点击顶部升级至 v1.2`
+      : "尚未检测到配套安全油猴桥接脚本，请先安装并刷新页面";
+    return;
+  }
+  isCheckingAuth.value = true;
+  try {
+    const status = await checkLocalBiliAuth(activeAuth.value);
+    authStatus.value = status;
+    if (!status.isLogin) {
+      authCheckError.value =
+        activeAuth.value.mode === "browser"
+          ? "当前浏览器未检测到 bilibili.com 登录态，请先在新标签页登录 B 站后再点「重新检测」，或关闭开关改为手动粘贴 Cookie"
+          : "手动填写的 Cookie 无效或已过期，请确认完整复制了包含 SESSDATA 的 Cookie 请求头";
+    }
+  } catch (err) {
+    authCheckError.value =
+      err instanceof Error ? err.message : "检测登录态失败";
+  } finally {
+    isCheckingAuth.value = false;
+  }
+};
+
+watch(useBrowserCookie, (enabled) => {
+  authStatus.value = null;
+  authCheckError.value = "";
+  if (enabled) {
+    void verifyLocalAuth();
+  }
+});
+
+watch(manualCookie, () => {
+  if (!useBrowserCookie.value) {
+    authStatus.value = null;
+    authCheckError.value = "";
+  }
+});
+
+onMounted(() => {
+  try {
+    const saved = localStorage.getItem("meow_bili_theme");
+    if (saved === "dark" || saved === "light") {
+      isDark.value = saved === "dark";
+    } else {
+      isDark.value = window.matchMedia("(prefers-color-scheme: dark)").matches;
+    }
+  } catch {
+    isDark.value = false;
+  }
+  applyTheme();
+  detectBridge();
+  window.addEventListener("meow-bili-bridge-ready", detectBridge);
+  window.setTimeout(detectBridge, 600);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("meow-bili-bridge-ready", detectBridge);
+});
+
+// ===== 抽选模式与第 1 步目标输入 =====
+const sourceMode = ref<LotterySourceMode>("dynamic");
+const opusInput = ref("");
+const videoInput = ref("");
+const videoLinkedOpusInput = ref("");
+const showVideoLinkedOpus = ref(false);
+
+const parsedOpusId = computed(() => extractOpusId(opusInput.value));
+const parsedVideo = computed(() => extractVideoTarget(videoInput.value));
+const parsedVideoLinkedOpus = computed(() =>
+  extractOpusId(videoLinkedOpusInput.value),
+);
+
+/** 当前模式对应的唯一缓存主键（全局模式自动绑定当前本机已登录账号） */
+const currentTargetCacheKey = computed<string | null>(() => {
+  if (sourceMode.value === "dynamic") {
+    return parsedOpusId.value ? `dynamic:${parsedOpusId.value}` : null;
+  }
+  if (sourceMode.value === "video") {
+    return parsedVideo.value ? parsedVideo.value.cacheKey : null;
+  }
+  return authStatus.value?.isLogin && authStatus.value.uid
+    ? `global:${authStatus.value.uid}`
+    : null;
+});
+
+/** 当前模式是否满足触发拉取的目标前置条件 */
+const hasValidTargetForSubmit = computed(() => {
+  if (sourceMode.value === "global") {
+    return hasActiveCookie.value;
+  }
+  return Boolean(currentTargetCacheKey.value);
+});
+
+const cachedPreview = ref<CachedDynamicRecord | null>(null);
+
+watch(currentTargetCacheKey, async (key) => {
+  cachedPreview.value = key ? await getCachedDynamic(key) : null;
+});
+
+// ===== 第 2 步：抽选人数规则 =====
+const winnerRule = ref<WinnerCountRule>({
+  mode: "fixed",
+  fixedCount: 3,
+  ratioStep: 200,
+  ratioAdd: 1,
+  ratioMin: 1,
+  ratioMax: 0,
+});
+
+// ===== 第 3 步：抽选参与要求 =====
+const requirements = ref<RequirementSelection>({
+  followers: true,
+  comments: false,
+  danmaku: false,
+  reposts: true,
+  likes: false,
+  guards: false,
+  fansClub: false,
+  fansClubMinLevel: null,
+  fansClubRequireLighted: false,
+});
+
+// 切换模式时保证至少有一项适合当前模式的默认勾选，避免切到视频/全局后处于空选态
+watch(sourceMode, (mode) => {
+  errorBanner.value = "";
+  const current = getRequiredDimensions(requirements.value, mode);
+  if (current.length === 0) {
+    if (mode === "global") {
+      requirements.value.guards = true;
+    } else if (mode === "video") {
+      requirements.value.comments = true;
+    } else {
+      requirements.value.reposts = true;
+    }
+  }
+});
+
+// 硬联动：勾选「舰长」时自动取消勾选「粉丝团」并使其置灰不可选
+watch(
+  () => requirements.value.guards,
+  (isGuardChecked) => {
+    if (isGuardChecked) {
+      requirements.value.fansClub = false;
+      requirements.value.fansClubMinLevel = null;
+      requirements.value.fansClubRequireLighted = false;
+    }
+  },
+);
+
+// ===== 第 4 步：本机过滤条件 + 免去条件 =====
+const filters = ref<FilterConfig>({
+  excludePureLotteryReposts: true,
+  enableMinLevel: false,
+  minLevel: 3,
+  enableFollowingLimit: false,
+  minFollowing: null,
+  maxFollowing: 1500,
+  enableFollowerLimit: false,
+  minFollower: 5,
+  maxFollower: null,
+  exemptGuards: false,
+  exemptFansClub: false,
+  exemptFansClubMinLevel: null,
+  exemptFansClubRequireLighted: false,
+});
+
+// 硬联动：过滤免去条件勾选「大航海舰长」时，自动取消并置灰「粉丝团」（舰长已包含）
+watch(
+  () => filters.value.exemptGuards,
+  (isGuardExempt) => {
+    if (isGuardExempt) {
+      filters.value.exemptFansClub = false;
+      filters.value.exemptFansClubMinLevel = null;
+      filters.value.exemptFansClubRequireLighted = false;
+    }
+  },
+);
+
+const requiredDims = computed(() =>
+  getRequiredDimensions(requirements.value, sourceMode.value),
+);
+const allNeededDims = computed(() =>
+  getAllNeededDimensions(requirements.value, filters.value, sourceMode.value),
+);
+
+const missingDimsHint = computed<FetchDimension[]>(() => {
+  return findMissingDimensions(cachedPreview.value, allNeededDims.value);
+});
+
+const COOKIE_REQUIRED_DIMS: readonly FetchDimension[] = [
+  "followers",
+  "comments",
+  "danmaku",
+  "reposts",
+  "likes",
+];
+
+const cookieRequiredSelectedDims = computed<FetchDimension[]>(() =>
+  requiredDims.value.filter((d) => COOKIE_REQUIRED_DIMS.includes(d)),
+);
+
+/** 是否必须使用本机 Cookie（全局模式始终需要本机登录账号；动态/视频模式仅在勾选登录态维度时必填） */
+const isCookieRequired = computed(
+  () =>
+    sourceMode.value === "global" ||
+    cookieRequiredSelectedDims.value.length > 0,
+);
+
+const isLocalFilterEnabled = computed(() =>
+  hasActiveLocalFilters(filters.value),
+);
+
+const ratioExampleCount = computed(() =>
+  computeWinnerCount(1000, winnerRule.value),
+);
+
+const DIM_LABELS: Record<FetchDimension, string> = {
+  followers: "关注 UP 主",
+  comments: "评论",
+  danmaku: "弹幕",
+  reposts: "转发",
+  likes: "点赞",
+  guards: "大航海舰长",
+  fansClub: "粉丝团",
+};
+
+const normalizedFansClubMinLevel = computed(() =>
+  normalizePositiveInt(requirements.value.fansClubMinLevel),
+);
+
+const normalizedExemptFansClubMinLevel = computed(() =>
+  normalizePositiveInt(filters.value.exemptFansClubMinLevel),
+);
+
+// ===== 拉取进度 & 阶段流转 =====
+const currentView = ref<"setup" | "stage">("setup");
+const isCollecting = ref(false);
+const progressInfo = ref<CollectProgressEvent | null>(null);
+const errorBanner = ref("");
+const cacheNotice = ref("");
+let activeAbortController: AbortController | null = null;
+
+// 过滤审核弹窗状态
+const showReviewModal = ref(false);
+const pendingDetail = ref<DynamicMeta | null>(null);
+const pendingTotalBeforeFilter = ref(0);
+const pendingPassedPool = ref<CandidateProfile[]>([]);
+const pendingFilteredOut = ref<FilteredOutEntry[]>([]);
+const pendingExempted = ref<ExemptedEntry[]>([]);
+const pendingWarnings = ref<string[]>([]);
+const pendingUsedCache = ref(false);
+const pendingIsDemo = ref(false);
+
+const pendingWinnerCount = computed(() =>
+  computeWinnerCount(pendingPassedPool.value.length, winnerRule.value),
+);
+
+// 正式抽选舞台状态
+const stageDetail = ref<DynamicMeta | null>(null);
+const stagePool = ref<CandidateProfile[]>([]);
+const stageWinnerCount = ref(1);
+
+const handleClearCache = async () => {
+  await clearAllLocalCache();
+  cachedPreview.value = null;
+  cacheNotice.value = "已清空全部本地 1 小时缓存喵~";
+  setTimeout(() => {
+    cacheNotice.value = "";
+  }, 2600);
+};
+
+const handleCancelCollect = () => {
+  activeAbortController?.abort();
+  activeAbortController = null;
+  isCollecting.value = false;
+  progressInfo.value = null;
+};
+
+/**
+ * 核心本机流程（兼容动态 / 视频 / 全局三种抽选模式）：
+ * 1. 校验目标输入、Cookie 必填项与 v1.2 安全签名桥接脚本；
+ * 2. ignoreCache = false 时按需增量复用 1 小时缓存；ignoreCache = true（「重新载入」）忽略全部缓存重拉；
+ * 3. 本机按参与要求 + 粉丝团等级求交集；
+ * 4. 本机富化过滤字段（免去条件命中者跳过查询）+ 执行过滤与免去规则；
+ * 5. 弹出审核确认窗口。
+ */
+const handleStartCollect = async (ignoreCache = false) => {
+  errorBanner.value = "";
+  const mode = sourceMode.value;
+  let cacheKey = currentTargetCacheKey.value;
+
+  if (mode !== "global" && !cacheKey) {
+    errorBanner.value =
+      mode === "dynamic"
+        ? "请先填入有效的 B 站 Opus 动态 ID 或完整动态链接喵~"
+        : "请先填入有效的视频 BV 号（如 BV1...）、av 号或完整视频链接喵~";
+    return;
+  }
+
+  const reqDims = requiredDims.value;
+  if (reqDims.length === 0) {
+    errorBanner.value = "请至少勾选一项抽选要求后再开始喵~";
+    return;
+  }
+
+  // 全局模式直接面向当前已登录账号，先确保已开启登录态且解析出登录 UID
+  if (mode === "global") {
+    if (!hasActiveCookie.value) {
+      errorBanner.value =
+        "全局抽选直接调用当前已登录的 B 站账号，请先开启「无感调用浏览器登录态」开关或手动填写 Cookie 喵~";
+      return;
+    }
+    if (!currentOriginAllowed.value) {
+      errorBanner.value = `当前访问域不在桥接插件授权白名单内，请使用正式域 ${PRODUCTION_BRIDGE_ORIGIN}`;
+      return;
+    }
+    if (!bridgeV3Ready.value) {
+      errorBanner.value = bridgeVersion.value
+        ? `检测到旧版油猴桥接脚本（v${bridgeVersion.value}），请先点击顶部「升级安全桥接 v1.2」并刷新页面`
+        : "尚未检测到配套安全油猴桥接脚本，请先点击顶部「安装安全桥接」安装并刷新页面";
+      return;
+    }
+    if (!cacheKey) {
+      try {
+        const status = await checkLocalBiliAuth(activeAuth.value);
+        authStatus.value = status;
+        if (!status.isLogin || !status.uid) {
+          errorBanner.value =
+            activeAuth.value.mode === "browser"
+              ? "当前浏览器尚未登录 bilibili.com，请先登录 B 站后再使用全局抽选"
+              : "手动填写的 Cookie 无效或已过期，无法识别当前登录账号";
+          return;
+        }
+        cacheKey = `global:${status.uid}`;
+      } catch (err) {
+        errorBanner.value =
+          err instanceof Error ? err.message : "检测当前登录账号失败";
+        return;
+      }
+    }
+  }
+
+  const resolvedCacheKey = cacheKey!;
+  const existingCache = ignoreCache
+    ? null
+    : await getCachedDynamic(resolvedCacheKey);
+  const allDims = allNeededDims.value;
+  const missingDims = findMissingDimensions(existingCache, allDims);
+
+  // 如果之前缓存的 followers 是非本人 UP 截断版，且用户刚切成了该 UP 本人的 Cookie，自动补拉 followers
+  const needsFollowerUpgrade = Boolean(
+    existingCache &&
+    allDims.includes("followers") &&
+    !missingDims.includes("followers") &&
+    existingCache.dimensions.followers?.truncated &&
+    !existingCache.detail.isCookieOwnerUp &&
+    authStatus.value?.isLogin &&
+    authStatus.value.uid === existingCache.detail.upMid,
+  );
+  const effectiveMissingDims: FetchDimension[] = needsFollowerUpgrade
+    ? [...missingDims, "followers"]
+    : missingDims;
+
+  const needsNetworkCollect = ignoreCache || effectiveMissingDims.length > 0;
+
+  if (needsNetworkCollect) {
+    if (isCookieRequired.value && !hasActiveCookie.value) {
+      errorBanner.value = `已勾选需要登录态的功能（${cookieRequiredSelectedDims.value.map((d) => DIM_LABELS[d]).join("、")}），请在下方开启「无感调用浏览器已登录 B 站 Cookie」或手动填写 Cookie 后再开始喵~`;
+      return;
+    }
+    if (!currentOriginAllowed.value) {
+      errorBanner.value = `当前访问域不在桥接插件授权白名单内，请使用正式域 ${PRODUCTION_BRIDGE_ORIGIN}`;
+      return;
+    }
+    if (!bridgeV3Ready.value) {
+      errorBanner.value = bridgeVersion.value
+        ? `检测到旧版油猴桥接脚本（v${bridgeVersion.value}），请先点击顶部「升级安全桥接 v1.2」并刷新页面`
+        : "尚未检测到配套安全油猴桥接脚本，请先点击顶部「安装安全桥接」安装并刷新页面";
+      return;
+    }
+  }
+
+  isCollecting.value = true;
+  pendingIsDemo.value = false;
+  progressInfo.value = {
+    stage: "detail",
+    message: ignoreCache
+      ? "正在忽略缓存，准备重新拉取全部数据..."
+      : "正在检查本地 1 小时缓存...",
+    current: 0,
+  };
+  activeAbortController = new AbortController();
+
+  try {
+    let activeCache: CachedDynamicRecord;
+    let collectWarnings: string[] = [];
+    let usedDynamicCache = false;
+    let usedMedalCache = false;
+    let usedRelationCache = false;
+
+    if (!needsNetworkCollect && existingCache) {
+      activeCache = existingCache;
+      collectWarnings = [...existingCache.warnings];
+      usedDynamicCache = true;
+      progressInfo.value = {
+        stage: "done",
+        message: "全部所选维度均命中本地 1 小时缓存，0 请求秒速加载！",
+        current: 1,
+        total: 1,
+      };
+    } else {
+      if (existingCache && !ignoreCache) {
+        usedDynamicCache = true;
+      }
+
+      const knownUidSet = new Set<string>();
+      if (existingCache) {
+        for (const dim of [
+          "comments",
+          "danmaku",
+          "reposts",
+          "likes",
+        ] as const) {
+          for (const u of existingCache.dimensions[dim]?.users ?? []) {
+            knownUidSet.add(u.uid);
+          }
+        }
+      }
+
+      const knownUids = Array.from(knownUidSet);
+      let cachedMedalUids: string[] = [];
+      let cachedRelationUids: string[] = [];
+      if (
+        !ignoreCache &&
+        existingCache?.detail?.upMid &&
+        knownUids.length > 0
+      ) {
+        const [medalMap, relMap] = await Promise.all([
+          getCachedUserMedalsMap(existingCache.detail.upMid, knownUids),
+          getCachedUserRelationsMap(existingCache.detail.upMid, knownUids),
+        ]);
+        cachedMedalUids = Array.from(medalMap.keys());
+        cachedRelationUids = Array.from(relMap.keys());
+        if (cachedMedalUids.length > 0) usedMedalCache = true;
+        if (cachedRelationUids.length > 0) usedRelationCache = true;
+      }
+
+      const dimsToFetch = ignoreCache ? allDims : effectiveMissingDims;
+      progressInfo.value = {
+        stage: "detail",
+        message: `正在拉取：${dimsToFetch.map((d) => DIM_LABELS[d]).join("、")}...`,
+        current: 0,
+      };
+
+      let localPayload: CollectResponsePayload;
+      if (mode === "dynamic") {
+        localPayload = await collectDynamicViaBridge({
+          opusId: parsedOpusId.value!,
+          dimensions: dimsToFetch,
+          auth: activeAuth.value,
+          knownCandidateUids: knownUids,
+          cachedMedalUids,
+          cachedRelationUids,
+          signal: activeAbortController.signal,
+          onProgress: (ev) => {
+            progressInfo.value = ev;
+          },
+        });
+      } else if (mode === "video") {
+        localPayload = await collectVideoViaBridge({
+          bvid: parsedVideo.value?.bvid,
+          aid: parsedVideo.value?.aid,
+          linkedOpusId: parsedVideoLinkedOpus.value ?? undefined,
+          dimensions: dimsToFetch,
+          auth: activeAuth.value,
+          knownCandidateUids: knownUids,
+          cachedMedalUids,
+          cachedRelationUids,
+          signal: activeAbortController.signal,
+          onProgress: (ev) => {
+            progressInfo.value = ev;
+          },
+        });
+      } else {
+        localPayload = await collectGlobalViaBridge({
+          dimensions: dimsToFetch,
+          auth: activeAuth.value,
+          cachedMedalUids,
+          cachedRelationUids,
+          signal: activeAbortController.signal,
+          onProgress: (ev) => {
+            progressInfo.value = ev;
+          },
+        });
+      }
+
+      // 确保以当前目标键保存，兼容 av 号归一化与全局登录账号缓存复用
+      localPayload.opusId = resolvedCacheKey;
+      activeCache = await mergeCachedDynamic(localPayload, ignoreCache);
+      cachedPreview.value = activeCache;
+      collectWarnings = [...activeCache.warnings];
+    }
+
+    const mergedPayload: CollectResponsePayload = {
+      opusId: activeCache.opusId,
+      fetchedAt: activeCache.detailFetchedAt,
+      detail: activeCache.detail,
+      dimensions: { ...activeCache.dimensions },
+      warnings: collectWarnings,
+    };
+
+    // 若需要粉丝团维度（抽选要求或免去条件），用 userMedals 正负缓存回填，并对新增未缓存互动候选人按需增量补查
+    if (allDims.includes("fansClub") && mode !== "global") {
+      const interactionUidSet = new Set<string>();
+      for (const dim of ["comments", "danmaku", "reposts", "likes"] as const) {
+        for (const u of mergedPayload.dimensions[dim]?.users ?? []) {
+          interactionUidSet.add(u.uid);
+        }
+      }
+      if (interactionUidSet.size > 0) {
+        const medalSync = await syncMedalCacheIntoPayload({
+          payload: mergedPayload,
+          candidateUids: Array.from(interactionUidSet),
+          needMedalCheck: true,
+          auth: activeAuth.value,
+          ignoreCache,
+          signal: activeAbortController.signal,
+          onProgress: (ev) => {
+            progressInfo.value = ev;
+          },
+        });
+        if (medalSync.usedMedalCache) {
+          usedMedalCache = true;
+        }
+      }
+    }
+
+    // 按多选参与要求求交集（同步应用粉丝团最低等级与灯牌点亮要求）
+    let basePool = buildIntersectionPool(mergedPayload, reqDims, {
+      fansClubMinLevel: requirements.value.fansClub
+        ? normalizedFansClubMinLevel.value
+        : null,
+      fansClubRequireLighted: requirements.value.fansClub
+        ? requirements.value.fansClubRequireLighted
+        : false,
+    });
+
+    // 非本人 UP 且开启了「关注」且粉丝列表被 B 站截断前 100 时，补充核查候选人公开关注列表（正负结果缓存 1 小时）
+    if (
+      reqDims.includes("followers") &&
+      mergedPayload.dimensions.followers?.truncated &&
+      !mergedPayload.detail.isCookieOwnerUp &&
+      bridgeV3Ready.value
+    ) {
+      const otherDims = reqDims.filter((d) => d !== "followers");
+      if (otherDims.length > 0) {
+        const nonFollowerPool = buildIntersectionPool(
+          mergedPayload,
+          otherDims,
+          {
+            fansClubMinLevel: requirements.value.fansClub
+              ? normalizedFansClubMinLevel.value
+              : null,
+            fansClubRequireLighted: requirements.value.fansClub
+              ? requirements.value.fansClubRequireLighted
+              : false,
+          },
+        );
+        const alreadyFollowed = new Set(basePool.map((u) => u.uid));
+        const toSupplement = nonFollowerPool.filter(
+          (u) => !alreadyFollowed.has(u.uid),
+        );
+        if (toSupplement.length > 0) {
+          let checked = 0;
+          for (const candidate of toSupplement) {
+            if (activeAbortController.signal.aborted) break;
+            checked += 1;
+            try {
+              const res = await checkCandidateFollowsViaBridge(
+                candidate.uid,
+                mergedPayload.detail.upMid,
+                activeAuth.value,
+                ignoreCache,
+              );
+              if (res.fromCache) {
+                usedRelationCache = true;
+              } else {
+                progressInfo.value = {
+                  stage: "local-enrich",
+                  message: `正在补充核查候选人公开关注列表（${checked}/${toSupplement.length}）`,
+                  current: checked,
+                  total: toSupplement.length,
+                };
+              }
+              if (res.status === "followed") {
+                basePool.push({
+                  ...candidate,
+                  badges: [...candidate.badges, "followers"],
+                });
+              }
+            } catch {
+              // 忽略单人补充异常
+            }
+          }
+        }
+      }
+    }
+
+    // 富化过滤字段（命中免去条件的舰长/粉丝团成员与已缓存名片/等级将直接跳过查询）
+    const {
+      enriched,
+      warnings: enrichWarnings,
+      usedLocalCache: usedEnrichCache,
+    } = await enrichCandidatesLocally({
+      candidates: basePool,
+      filters: filters.value,
+      auth: activeAuth.value,
+      ignoreCache,
+      signal: activeAbortController.signal,
+      onProgress: (ev) => {
+        progressInfo.value = ev;
+      },
+    });
+
+    // 执行过滤条件与免去保留规则
+    const { passed, filteredOut, exempted } = applyLocalFilters(
+      enriched,
+      filters.value,
+    );
+
+    pendingDetail.value = mergedPayload.detail;
+    pendingTotalBeforeFilter.value = enriched.length;
+    pendingPassedPool.value = passed;
+    pendingFilteredOut.value = filteredOut;
+    pendingExempted.value = exempted;
+    pendingWarnings.value = [...collectWarnings, ...enrichWarnings];
+    pendingUsedCache.value =
+      !ignoreCache &&
+      (usedDynamicCache ||
+        usedMedalCache ||
+        usedRelationCache ||
+        usedEnrichCache);
+    showReviewModal.value = true;
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") {
+      errorBanner.value = "已取消本次拉取操作";
+    } else {
+      errorBanner.value =
+        err instanceof Error ? err.message : "拉取数据失败，请稍后重试";
+    }
+  } finally {
+    isCollecting.value = false;
+    progressInfo.value = null;
+    activeAbortController = null;
+  }
+};
+
+/** 审核弹窗点击「重新载入」：关闭弹窗并忽略全部缓存重新拉取 */
+const handleReloadIgnoreCache = () => {
+  showReviewModal.value = false;
+  void handleStartCollect(true);
+};
+
+/** 本地一键演示模式（适配当前所选的动态 / 视频 / 全局三种模式） */
+const handleRunDemoMode = () => {
+  errorBanner.value = "";
+  const mode = sourceMode.value;
+  let targetId = "1280410466309373954";
+
+  if (mode === "dynamic") {
+    targetId = parsedOpusId.value || "1280410466309373954";
+    opusInput.value = `https://www.bilibili.com/opus/${targetId}?spm_id_from=333.1387.0.0`;
+  } else if (mode === "video") {
+    targetId = parsedVideo.value?.bvid || "BV1xx411c7mD";
+    videoInput.value = `https://www.bilibili.com/video/${targetId}`;
+  } else {
+    targetId = authStatus.value?.uid || "433307";
+  }
+
+  const { payload, candidates } = buildDemoDataset(mode, targetId);
+
+  let demoPool = candidates;
+  if (requirements.value.guards) {
+    demoPool = candidates.filter((c) => c.guardLevel > 0);
+  } else if (requirements.value.fansClub) {
+    const minLv = normalizedFansClubMinLevel.value;
+    const reqLit = requirements.value.fansClubRequireLighted;
+    demoPool = candidates.filter(
+      (c) =>
+        (c.inFansClub || c.medalLevel > 0 || c.guardLevel > 0) &&
+        (minLv === null || c.medalLevel >= minLv) &&
+        (!reqLit || c.medalLighted === true || c.guardLevel > 0),
+    );
+  }
+
+  const { passed, filteredOut, exempted } = applyLocalFilters(
+    demoPool,
+    filters.value,
+  );
+
+  pendingDetail.value = payload.detail;
+  pendingTotalBeforeFilter.value = demoPool.length;
+  pendingPassedPool.value = passed;
+  pendingFilteredOut.value = filteredOut;
+  pendingExempted.value = exempted;
+  pendingWarnings.value = payload.warnings;
+  pendingUsedCache.value = false;
+  pendingIsDemo.value = true;
+  showReviewModal.value = true;
+};
+
+const handleConfirmReview = () => {
+  if (!pendingDetail.value || pendingPassedPool.value.length === 0) return;
+  stageDetail.value = pendingDetail.value;
+  stagePool.value = [...pendingPassedPool.value];
+  stageWinnerCount.value = pendingWinnerCount.value;
+  showReviewModal.value = false;
+  currentView.value = "stage";
+};
+
+const handleCancelReview = () => {
+  showReviewModal.value = false;
+};
+
+const handleSanitizeIntInput = (
+  target: "reqFansClub" | "exemptFansClub",
+  raw: string,
+) => {
+  const digits = raw.replace(/[^\d]/g, "");
+  const num = digits ? Math.min(40, Math.max(1, parseInt(digits, 10))) : null;
+  if (target === "reqFansClub") {
+    requirements.value.fansClubMinLevel = num;
+  } else {
+    filters.value.exemptFansClubMinLevel = num;
+  }
+};
+</script>
+
+<template>
+  <div class="min-h-screen flex flex-col">
+    <!-- 顶部清透 Bento 导航栏 -->
+    <header class="sticky top-0 z-40 px-4 pt-3.5 pb-1.5">
+      <nav
+        class="max-w-5xl mx-auto bento-card px-4 py-2.5 flex items-center justify-between gap-2 backdrop-blur-md"
+      >
+        <div class="flex items-center gap-2.5 min-w-0">
+          <img
+            src="/icon.avif"
+            alt="猫猫小破站抽选助手"
+            class="w-9 h-9 rounded-full object-cover shadow-sm shrink-0"
+          />
+          <div class="min-w-0">
+            <h1
+              class="text-sm sm:text-base font-extrabold tracking-tight text-slate-800 dark:text-slate-100 truncate"
+            >
+              猫猫小破站抽选助手
+            </h1>
+            <p
+              class="text-[10px] text-slate-400 dark:text-slate-500 leading-none truncate mt-0.5"
+            >
+              动态 / 视频 / 全局三合一 · 非对称签名直连 · 零后端零上传
+            </p>
+          </div>
+        </div>
+
+        <div class="flex items-center gap-1.5 shrink-0">
+          <!-- 油猴安全签名桥接状态胶囊 -->
+          <a
+            v-if="!bridgeVersion"
+            href="/meow-bili-bridge.user.js"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-2xl text-xs font-semibold bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-200/90 dark:border-amber-500/30 hover:brightness-95 transition-all"
+            title="安装配套安全桥接油猴脚本（绑定 biliselection.nanorocky.top，ECDSA P-256 + 1s 防重放）"
+          >
+            <Download class="w-3.5 h-3.5" />
+            <span>安装安全桥接</span>
+          </a>
+          <a
+            v-else-if="!bridgeV3Ready"
+            href="/meow-bili-bridge.user.js"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-2xl text-xs font-semibold bg-rose-50 dark:bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-200/90 dark:border-rose-500/30 hover:brightness-95 transition-all"
+            title="点击升级至 v1.2：启用非对称签名、灯牌与关注正负缓存及跨稿件共享"
+          >
+            <Download class="w-3.5 h-3.5" />
+            <span>升级安全桥接 v1.2</span>
+          </a>
+          <span
+            v-else
+            class="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-2xl text-xs font-semibold bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200/80 dark:border-emerald-500/30"
+            :title="`已就绪 · 协议 ${BRIDGE_AUTH_SCHEME} · 绑定域 biliselection.nanorocky.top`"
+          >
+            <Plug class="w-3.5 h-3.5" />
+            <span>安全桥接 v{{ bridgeVersion }}</span>
+          </span>
+
+          <!-- 本地演示按钮 -->
+          <button
+            v-if="currentView === 'setup'"
+            type="button"
+            @click="handleRunDemoMode"
+            class="btn-ghost text-xs px-3 py-1.5 border border-[#dce6f5] dark:border-[#293855]"
+            title="使用 36 位模拟用户直接预览当前模式的过滤免去弹窗与抽选动画"
+          >
+            <Play class="w-3.5 h-3.5 text-[#fb7299]" />
+            <span class="hidden md:inline">演示动画</span>
+          </button>
+
+          <!-- 清空本地缓存 -->
+          <button
+            type="button"
+            @click="handleClearCache"
+            class="btn-ghost text-xs p-2"
+            title="清空本地 1 小时 IndexedDB 缓存"
+          >
+            <Trash2 class="w-4 h-4" />
+          </button>
+
+          <!-- 深浅主题切换 -->
+          <button
+            type="button"
+            @click="toggleTheme"
+            class="btn-ghost text-xs p-2"
+            :title="isDark ? '切换浅色模式' : '切换深色模式'"
+          >
+            <Sun v-if="isDark" class="w-4 h-4 text-amber-400" />
+            <Moon v-else class="w-4 h-4 text-[#7c7cf6]" />
+          </button>
+        </div>
+      </nav>
+    </header>
+
+    <!-- 轻提示条 -->
+    <div v-if="cacheNotice" class="max-w-5xl w-full mx-auto px-4 pt-2">
+      <div
+        class="rounded-2xl px-4 py-2 bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/30 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2"
+      >
+        <CheckCircle2 class="w-4 h-4 shrink-0" />
+        <span>{{ cacheNotice }}</span>
+      </div>
+    </div>
+
+    <!-- 主内容区域 -->
+    <main class="flex-1 max-w-5xl w-full mx-auto px-4 py-6">
+      <!-- ================= 视图 A：规则与目标配置页 ================= -->
+      <div v-if="currentView === 'setup'" class="space-y-5">
+        <!-- 模式切换卡 + 卡片 1：填写抽选目标 -->
+        <section class="bento-card p-6 space-y-4">
+          <!-- 三合一模式分段切换器 -->
+          <div
+            class="grid grid-cols-3 gap-2 p-1.5 rounded-2xl bg-[#f1f5fb] dark:bg-[#101726]"
+          >
+            <button
+              type="button"
+              @click="sourceMode = 'dynamic'"
+              class="py-2.5 px-3 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5"
+              :class="
+                sourceMode === 'dynamic'
+                  ? 'bg-white dark:bg-[#1e2a42] text-[#fb7299] shadow-sm'
+                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+              "
+            >
+              <FileText class="w-3.5 h-3.5 shrink-0" />
+              <span>动态抽选</span>
+            </button>
+            <button
+              type="button"
+              @click="sourceMode = 'video'"
+              class="py-2.5 px-3 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5"
+              :class="
+                sourceMode === 'video'
+                  ? 'bg-white dark:bg-[#1e2a42] text-[#4f8ff7] shadow-sm'
+                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+              "
+            >
+              <Film class="w-3.5 h-3.5 shrink-0" />
+              <span>视频抽选</span>
+            </button>
+            <button
+              type="button"
+              @click="sourceMode = 'global'"
+              class="py-2.5 px-3 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5"
+              :class="
+                sourceMode === 'global'
+                  ? 'bg-white dark:bg-[#1e2a42] text-[#7c7cf6] shadow-sm'
+                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+              "
+            >
+              <Globe class="w-3.5 h-3.5 shrink-0" />
+              <span>全局抽选</span>
+            </button>
+          </div>
+
+          <div class="flex items-center justify-between gap-2 flex-wrap pt-1">
+            <div class="flex items-center gap-2.5">
+              <div
+                class="w-8 h-8 rounded-xl flex items-center justify-center"
+                :class="
+                  sourceMode === 'video'
+                    ? 'bg-[#eef5ff] dark:bg-sky-500/18 text-[#4f8ff7]'
+                    : sourceMode === 'global'
+                      ? 'bg-[#eeecff] dark:bg-indigo-500/18 text-[#7c7cf6]'
+                      : 'bg-[#fdebf1] dark:bg-[#fb7299]/18 text-[#fb7299]'
+                "
+              >
+                <Link2 class="w-4 h-4" />
+              </div>
+              <div>
+                <h2
+                  class="text-sm font-bold text-slate-800 dark:text-slate-100"
+                >
+                  <template v-if="sourceMode === 'dynamic'">
+                    1. 填写 B 站 Opus 动态 ID 或链接
+                  </template>
+                  <template v-else-if="sourceMode === 'video'">
+                    1. 填写 B 站视频 BV / av 号或视频链接
+                  </template>
+                  <template v-else>
+                    1. 全局抽选目标（自动调用当前已登录 B 站账号）
+                  </template>
+                </h2>
+                <p class="text-[11px] text-slate-400">
+                  <template v-if="sourceMode === 'dynamic'">
+                    支持粘贴纯 ID（如 1280410466309373954）或完整
+                    bilibili.com/opus/... 链接，自动提取
+                  </template>
+                  <template v-else-if="sourceMode === 'video'">
+                    支持 BV 号（如 BV1xx411c7mD）、av 号或完整
+                    bilibili.com/video/... 链接
+                  </template>
+                  <template v-else>
+                    无需填写 UID，直接对当前登录账号的大航海舰长 / 粉丝团 /
+                    关注粉丝池开抽
+                  </template>
+                </p>
+              </div>
+            </div>
+
+            <!-- 命中本地缓存状态 + 一键重新载入按钮 -->
+            <div
+              v-if="cachedPreview"
+              class="inline-flex items-center gap-2 flex-wrap"
+            >
+              <span
+                class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200/80 dark:border-emerald-500/30"
+              >
+                <Database class="w-3.5 h-3.5" />
+                <span>
+                  命中本地缓存（剩
+                  {{ getCacheRemainingMinutes(cachedPreview.detailFetchedAt) }}
+                  分钟）
+                </span>
+              </span>
+              <button
+                type="button"
+                :disabled="isCollecting || requiredDims.length === 0"
+                @click="handleStartCollect(true)"
+                class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-[#eef5ff] dark:bg-sky-500/15 text-[#2e5ec4] dark:text-sky-300 border border-[#c7dcff] dark:border-sky-500/35 hover:brightness-95 transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                title="忽略全部本地 1 小时缓存，立刻重新拉取全部数据"
+              >
+                <RefreshCw class="w-3 h-3" />
+                <span>重新载入</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 动态模式输入框 -->
+          <template v-if="sourceMode === 'dynamic'">
+            <input
+              v-model="opusInput"
+              type="text"
+              placeholder="例如：1280410466309373954 或 https://www.bilibili.com/opus/1280410466309373954?spm_id_from=333.1387.0.0"
+              class="bento-input text-sm font-mono"
+            />
+          </template>
+
+          <!-- 视频模式输入框 -->
+          <template v-else-if="sourceMode === 'video'">
+            <input
+              v-model="videoInput"
+              type="text"
+              placeholder="例如：BV1xx411c7mD、av170001 或 https://www.bilibili.com/video/BV1xx411c7mD/"
+              class="bento-input text-sm font-mono"
+            />
+            <div>
+              <button
+                type="button"
+                @click="showVideoLinkedOpus = !showVideoLinkedOpus"
+                class="text-[11px] text-slate-500 dark:text-slate-400 hover:text-[#4f8ff7] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <ChevronUp v-if="showVideoLinkedOpus" class="w-3 h-3" />
+                <ChevronDown v-else class="w-3 h-3" />
+                <span>
+                  可选：手动指定该视频对应的投稿动态
+                  ID（用于很早发布的视频补抓转发/动态赞）
+                </span>
+              </button>
+              <input
+                v-if="showVideoLinkedOpus"
+                v-model="videoLinkedOpusInput"
+                type="text"
+                placeholder="默认自动匹配 UP 主近期空间投稿动态，若发布很久可在此粘贴关联动态 ID 或链接"
+                class="bento-input text-xs font-mono mt-2"
+              />
+            </div>
+          </template>
+
+          <!-- 全局模式：自动锁定本机已登录账号，不填写 UID -->
+          <template v-else>
+            <div
+              class="rounded-2xl p-4 border flex items-center justify-between gap-3 flex-wrap"
+              :class="
+                authStatus?.isLogin
+                  ? 'bg-[#f4f3ff]/80 dark:bg-indigo-500/12 border-[#c8c4ff] dark:border-indigo-500/35'
+                  : 'bento-tile'
+              "
+            >
+              <div
+                v-if="authStatus?.isLogin"
+                class="flex items-center gap-3 min-w-0"
+              >
+                <UserAvatar
+                  :src="authStatus.face"
+                  :name="authStatus.uname"
+                  :uid="authStatus.uid"
+                  size-class="w-10 h-10 text-sm"
+                />
+                <div class="min-w-0">
+                  <div
+                    class="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5 flex-wrap"
+                  >
+                    <UserCheck class="w-3.5 h-3.5 text-[#7c7cf6] shrink-0" />
+                    <span class="truncate">{{ authStatus.uname }}</span>
+                    <span
+                      class="text-[10px] font-mono text-slate-400 dark:text-slate-500"
+                    >
+                      UID {{ authStatus.uid }}
+                    </span>
+                  </div>
+                  <p class="text-[11px] text-emerald-600 dark:text-emerald-400">
+                    已自动绑定当前登录账号，无需手动输入 UID
+                  </p>
+                </div>
+              </div>
+
+              <div v-else class="flex items-center gap-2.5 text-xs">
+                <UserCheck class="w-4 h-4 text-[#7c7cf6] shrink-0" />
+                <div class="space-y-0.5">
+                  <div class="font-bold text-slate-700 dark:text-slate-200">
+                    {{
+                      hasActiveCookie
+                        ? "已提供 Cookie，点击下方检测或直接开始将自动识别登录账号"
+                        : "请先开启「无感调用浏览器已登录 B 站 Cookie」或手动填写 Cookie"
+                    }}
+                  </div>
+                  <p class="text-[11px] text-slate-400">
+                    非本人账号无法拉取完整粉丝池，全局抽选始终直接面向当前登录账号
+                  </p>
+                </div>
+              </div>
+
+              <button
+                v-if="!useBrowserCookie && !manualCookie.trim()"
+                type="button"
+                @click="useBrowserCookie = true"
+                class="btn-sky text-xs px-4 py-2 shrink-0"
+              >
+                <Sparkles class="w-3.5 h-3.5" />
+                <span>一键开启无感浏览器登录态</span>
+              </button>
+              <button
+                v-else
+                type="button"
+                :disabled="isCheckingAuth"
+                @click="verifyLocalAuth"
+                class="btn-ghost text-xs px-3 py-1.5 border border-[#d6d4ff] dark:border-indigo-500/35 shrink-0"
+              >
+                <RefreshCw
+                  class="w-3.5 h-3.5"
+                  :class="{ 'animate-spin': isCheckingAuth }"
+                />
+                <span>{{ authStatus?.isLogin ? "刷新账号" : "检测账号" }}</span>
+              </button>
+            </div>
+          </template>
+
+          <!-- 实时解析识别徽章 + 缓存提示 -->
+          <div class="flex items-center gap-2 flex-wrap text-xs">
+            <template v-if="sourceMode === 'dynamic'">
+              <span
+                v-if="parsedOpusId"
+                class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#eef5ff] dark:bg-sky-500/15 text-[#3b76e5] dark:text-sky-300 font-mono text-[11px] font-semibold"
+              >
+                <CheckCircle2 class="w-3.5 h-3.5" />
+                <span>已识别 Opus ID：{{ parsedOpusId }}</span>
+              </span>
+              <span
+                v-else-if="opusInput.trim()"
+                class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-rose-50 dark:bg-rose-500/15 text-rose-600 dark:text-rose-300 text-[11px]"
+              >
+                <AlertCircle class="w-3.5 h-3.5" />
+                <span>未识别到有效的 B 站动态 ID</span>
+              </span>
+            </template>
+
+            <template v-else-if="sourceMode === 'video'">
+              <span
+                v-if="parsedVideo"
+                class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#eef5ff] dark:bg-sky-500/15 text-[#3b76e5] dark:text-sky-300 font-mono text-[11px] font-semibold"
+              >
+                <CheckCircle2 class="w-3.5 h-3.5" />
+                <span>已识别视频：{{ parsedVideo.displayLabel }}</span>
+              </span>
+              <span
+                v-else-if="videoInput.trim()"
+                class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-rose-50 dark:bg-rose-500/15 text-rose-600 dark:text-rose-300 text-[11px]"
+              >
+                <AlertCircle class="w-3.5 h-3.5" />
+                <span>未识别到有效的 BV 号或 av 号</span>
+              </span>
+            </template>
+
+            <template v-else>
+              <span
+                v-if="authStatus?.isLogin && authStatus.uid"
+                class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#eeecff] dark:bg-indigo-500/15 text-[#5b5ce6] dark:text-indigo-300 font-mono text-[11px] font-semibold"
+              >
+                <CheckCircle2 class="w-3.5 h-3.5" />
+                <span
+                  >全局目标：{{ authStatus.uname }} (UID
+                  {{ authStatus.uid }})</span
+                >
+              </span>
+            </template>
+
+            <span
+              v-if="
+                currentTargetCacheKey &&
+                cachedPreview &&
+                missingDimsHint.length > 0
+              "
+              class="text-[11px] text-slate-500 dark:text-slate-400"
+            >
+              本次仅需增量补拉：{{
+                missingDimsHint.map((d) => DIM_LABELS[d]).join("、")
+              }}
+            </span>
+            <span
+              v-else-if="
+                currentTargetCacheKey &&
+                cachedPreview &&
+                missingDimsHint.length === 0 &&
+                requiredDims.length > 0
+              "
+              class="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium"
+            >
+              所需维度本地均已缓存，点击确认即可 0
+              请求秒进（也可点右上「重新载入」全量刷新）
+            </span>
+          </div>
+        </section>
+
+        <!-- 卡片 2 & 3：抽选人数规则 & 参与要求 -->
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <!-- 左侧 5 栏：抽选人数规则 -->
+          <section class="lg:col-span-5 bento-card p-6 space-y-4">
+            <div class="flex items-center gap-2.5">
+              <div
+                class="w-8 h-8 rounded-xl bg-[#eef5ff] dark:bg-sky-500/18 text-[#4f8ff7] flex items-center justify-center"
+              >
+                <Users class="w-4 h-4" />
+              </div>
+              <div>
+                <h2
+                  class="text-sm font-bold text-slate-800 dark:text-slate-100"
+                >
+                  2. 抽选人数规则
+                </h2>
+                <p class="text-[11px] text-slate-400">
+                  支持固定名额，或随最终有效人数自动递增
+                </p>
+              </div>
+            </div>
+
+            <div
+              class="grid grid-cols-2 gap-2 p-1 rounded-2xl bg-[#f1f5fb] dark:bg-[#101726]"
+            >
+              <button
+                type="button"
+                @click="winnerRule.mode = 'fixed'"
+                class="py-2 rounded-xl text-xs font-bold transition-all cursor-pointer"
+                :class="
+                  winnerRule.mode === 'fixed'
+                    ? 'bg-white dark:bg-[#1e2a42] text-[#fb7299] shadow-sm'
+                    : 'text-slate-500 dark:text-slate-400'
+                "
+              >
+                固定抽选人数
+              </button>
+              <button
+                type="button"
+                @click="winnerRule.mode = 'ratio'"
+                class="py-2 rounded-xl text-xs font-bold transition-all cursor-pointer"
+                :class="
+                  winnerRule.mode === 'ratio'
+                    ? 'bg-white dark:bg-[#1e2a42] text-[#4f8ff7] shadow-sm'
+                    : 'text-slate-500 dark:text-slate-400'
+                "
+              >
+                按过滤后人数动态调整
+              </button>
+            </div>
+
+            <div
+              v-if="winnerRule.mode === 'fixed'"
+              class="bento-tile p-4 space-y-2.5"
+            >
+              <label
+                class="block text-xs font-semibold text-slate-600 dark:text-slate-300"
+              >
+                固定中奖人数
+              </label>
+              <div class="flex items-center gap-2.5">
+                <input
+                  v-model.number="winnerRule.fixedCount"
+                  type="number"
+                  min="1"
+                  max="999"
+                  class="bento-input w-28 text-center font-bold text-sm tabular-nums"
+                />
+                <span class="text-xs text-slate-500">位幸运儿</span>
+              </div>
+              <div class="flex gap-1.5 pt-1 flex-wrap">
+                <button
+                  v-for="n in [1, 2, 3, 5, 10]"
+                  :key="n"
+                  type="button"
+                  @click="winnerRule.fixedCount = n"
+                  class="px-2.5 py-1 rounded-xl text-[11px] bg-white dark:bg-[#151d2e] border border-[#dce6f5] dark:border-[#2a3956] hover:border-[#fb7299] cursor-pointer"
+                >
+                  {{ n }} 人
+                </button>
+              </div>
+            </div>
+
+            <div v-else class="bento-tile p-4 space-y-3">
+              <div
+                class="flex items-center gap-2 flex-wrap text-xs text-slate-600 dark:text-slate-300"
+              >
+                <span>最终过滤后每满</span>
+                <input
+                  v-model.number="winnerRule.ratioStep"
+                  type="number"
+                  min="1"
+                  class="bento-input w-20 py-1.5 text-center font-bold text-xs tabular-nums"
+                />
+                <span>人，名额 +</span>
+                <input
+                  v-model.number="winnerRule.ratioAdd"
+                  type="number"
+                  min="1"
+                  class="bento-input w-16 py-1.5 text-center font-bold text-xs tabular-nums"
+                />
+                <span>人</span>
+              </div>
+              <div class="grid grid-cols-2 gap-2.5 text-xs">
+                <div>
+                  <label class="block text-[11px] text-slate-400 mb-1">
+                    保底最少抽（人）
+                  </label>
+                  <input
+                    v-model.number="winnerRule.ratioMin"
+                    type="number"
+                    min="1"
+                    class="bento-input py-1.5 text-xs text-center font-semibold"
+                  />
+                </div>
+                <div>
+                  <label class="block text-[11px] text-slate-400 mb-1">
+                    封顶上限（0=不限）
+                  </label>
+                  <input
+                    v-model.number="winnerRule.ratioMax"
+                    type="number"
+                    min="0"
+                    class="bento-input py-1.5 text-xs text-center font-semibold"
+                  />
+                </div>
+              </div>
+              <div
+                class="text-[11px] px-3 py-2 rounded-xl bg-white/80 dark:bg-[#151d2e]/80 text-slate-500 dark:text-slate-400"
+              >
+                示例预览：若最终有效入池
+                <strong class="text-slate-700 dark:text-slate-200">1000</strong>
+                人，将自动抽选
+                <strong class="text-[#4f8ff7]">{{ ratioExampleCount }}</strong>
+                人
+              </div>
+            </div>
+          </section>
+
+          <!-- 右侧 7 栏：按模式动态适配的参与要求多选（交集） -->
+          <section class="lg:col-span-7 bento-card p-6 space-y-4">
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <div class="flex items-center gap-2.5">
+                <div
+                  class="w-8 h-8 rounded-xl bg-[#eeecff] dark:bg-indigo-500/18 text-[#7c7cf6] flex items-center justify-center"
+                >
+                  <Sparkles class="w-4 h-4" />
+                </div>
+                <div>
+                  <h2
+                    class="text-sm font-bold text-slate-800 dark:text-slate-100"
+                  >
+                    3. 抽选参与要求（可多选，取交集）
+                  </h2>
+                  <p class="text-[11px] text-slate-400">
+                    <template v-if="sourceMode === 'global'">
+                      全局模式直接面向当前登录账号的大航海舰长 /
+                      粉丝团（含熄灭灯牌）/ 粉丝池开抽
+                    </template>
+                    <template v-else-if="sourceMode === 'video'">
+                      支持视频评论、弹幕（UP 主本人）、转发、点赞（UP
+                      主本人）与身份要求
+                    </template>
+                    <template v-else>
+                      例如「关注 +
+                      转发」需同时满足；勾选「舰长」将自动置灰「粉丝团」
+                    </template>
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+              <!-- 关注 UP 主 / 全局粉丝（三模式通用） -->
+              <label
+                class="rounded-2xl p-3.5 border cursor-pointer transition-all select-none flex items-center gap-2.5"
+                :class="
+                  requirements.followers
+                    ? 'bg-[#fdebf1]/90 dark:bg-[#fb7299]/18 border-[#fb7299] text-[#d94672] dark:text-[#ff98b6]'
+                    : 'bento-tile text-slate-600 dark:text-slate-300 hover:border-[#b9d4f7]'
+                "
+              >
+                <input
+                  v-model="requirements.followers"
+                  type="checkbox"
+                  class="accent-[#fb7299]"
+                />
+                <Users class="w-4 h-4 shrink-0" />
+                <div class="min-w-0">
+                  <div class="text-xs font-bold leading-tight">
+                    {{ sourceMode === "global" ? "UP 主粉丝" : "关注 UP 主" }}
+                  </div>
+                  <div class="text-[9px] opacity-70 leading-tight mt-0.5">
+                    {{
+                      sourceMode === "global"
+                        ? "需 Cookie"
+                        : "需 Cookie · 本人最准"
+                    }}
+                  </div>
+                </div>
+              </label>
+
+              <!-- 转发（动态 & 视频） -->
+              <label
+                v-if="sourceMode !== 'global'"
+                class="rounded-2xl p-3.5 border cursor-pointer transition-all select-none flex items-center gap-2.5"
+                :class="
+                  requirements.reposts
+                    ? 'bg-[#eef5ff] dark:bg-sky-500/18 border-[#4f8ff7] text-[#2e5ec4] dark:text-sky-300'
+                    : 'bento-tile text-slate-600 dark:text-slate-300 hover:border-[#b9d4f7]'
+                "
+              >
+                <input
+                  v-model="requirements.reposts"
+                  type="checkbox"
+                  class="accent-[#4f8ff7]"
+                />
+                <Repeat2 class="w-4 h-4 shrink-0" />
+                <div class="min-w-0">
+                  <div class="text-xs font-bold leading-tight">
+                    {{ sourceMode === "video" ? "转发视频" : "转发动态" }}
+                  </div>
+                  <div class="text-[9px] opacity-70 leading-tight mt-0.5">
+                    需 Cookie
+                  </div>
+                </div>
+              </label>
+
+              <!-- 评论（动态 & 视频） -->
+              <label
+                v-if="sourceMode !== 'global'"
+                class="rounded-2xl p-3.5 border cursor-pointer transition-all select-none flex items-center gap-2.5"
+                :class="
+                  requirements.comments
+                    ? 'bg-[#eef5ff] dark:bg-sky-500/18 border-[#4f8ff7] text-[#2e5ec4] dark:text-sky-300'
+                    : 'bento-tile text-slate-600 dark:text-slate-300 hover:border-[#b9d4f7]'
+                "
+              >
+                <input
+                  v-model="requirements.comments"
+                  type="checkbox"
+                  class="accent-[#4f8ff7]"
+                />
+                <MessageSquare class="w-4 h-4 shrink-0" />
+                <div class="min-w-0">
+                  <div class="text-xs font-bold leading-tight">
+                    {{ sourceMode === "video" ? "评论视频" : "评论动态" }}
+                  </div>
+                  <div class="text-[9px] opacity-70 leading-tight mt-0.5">
+                    需 Cookie
+                  </div>
+                </div>
+              </label>
+
+              <!-- 弹幕（仅视频模式） -->
+              <label
+                v-if="sourceMode === 'video'"
+                class="rounded-2xl p-3.5 border cursor-pointer transition-all select-none flex items-center gap-2.5"
+                :class="
+                  requirements.danmaku
+                    ? 'bg-[#eef5ff] dark:bg-sky-500/18 border-[#4f8ff7] text-[#2e5ec4] dark:text-sky-300'
+                    : 'bento-tile text-slate-600 dark:text-slate-300 hover:border-[#b9d4f7]'
+                "
+              >
+                <input
+                  v-model="requirements.danmaku"
+                  type="checkbox"
+                  class="accent-[#4f8ff7]"
+                />
+                <MessageCircle class="w-4 h-4 shrink-0" />
+                <div class="min-w-0">
+                  <div class="text-xs font-bold leading-tight">发送弹幕</div>
+                  <div class="text-[9px] opacity-70 leading-tight mt-0.5">
+                    需 UP 本人 Cookie
+                  </div>
+                </div>
+              </label>
+
+              <!-- 点赞（动态 & 视频） -->
+              <label
+                v-if="sourceMode !== 'global'"
+                class="rounded-2xl p-3.5 border cursor-pointer transition-all select-none flex items-center gap-2.5"
+                :class="
+                  requirements.likes
+                    ? 'bg-[#eef5ff] dark:bg-sky-500/18 border-[#4f8ff7] text-[#2e5ec4] dark:text-sky-300'
+                    : 'bento-tile text-slate-600 dark:text-slate-300 hover:border-[#b9d4f7]'
+                "
+              >
+                <input
+                  v-model="requirements.likes"
+                  type="checkbox"
+                  class="accent-[#4f8ff7]"
+                />
+                <ThumbsUp class="w-4 h-4 shrink-0" />
+                <div class="min-w-0">
+                  <div class="text-xs font-bold leading-tight">
+                    {{ sourceMode === "video" ? "点赞视频" : "点赞动态" }}
+                  </div>
+                  <div class="text-[9px] opacity-70 leading-tight mt-0.5">
+                    {{
+                      sourceMode === "video" ? "需 UP 本人 Cookie" : "需 Cookie"
+                    }}
+                  </div>
+                </div>
+              </label>
+
+              <!-- 舰长（三模式通用） -->
+              <label
+                class="rounded-2xl p-3.5 border cursor-pointer transition-all select-none flex items-center gap-2.5"
+                :class="
+                  requirements.guards
+                    ? 'bg-amber-50 dark:bg-amber-500/18 border-amber-400 text-amber-700 dark:text-amber-300'
+                    : 'bento-tile text-slate-600 dark:text-slate-300 hover:border-[#b9d4f7]'
+                "
+              >
+                <input
+                  v-model="requirements.guards"
+                  type="checkbox"
+                  class="accent-amber-500"
+                />
+                <Anchor class="w-4 h-4 shrink-0" />
+                <div class="min-w-0">
+                  <div class="text-xs font-bold leading-tight">大航海舰长</div>
+                  <div class="text-[9px] opacity-70 leading-tight mt-0.5">
+                    免 Cookie 可用
+                  </div>
+                </div>
+              </label>
+
+              <!-- 粉丝团（勾选舰长时置灰不可勾选） -->
+              <label
+                class="rounded-2xl p-3.5 border transition-all select-none flex items-center gap-2.5"
+                :class="
+                  requirements.guards
+                    ? 'bg-slate-100/80 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 text-slate-400 dark:text-slate-500 opacity-55 cursor-not-allowed'
+                    : requirements.fansClub
+                      ? 'bg-[#eeecff] dark:bg-indigo-500/18 border-[#7c7cf6] text-[#5b5ce6] dark:text-indigo-300 cursor-pointer'
+                      : 'bento-tile text-slate-600 dark:text-slate-300 hover:border-[#b9d4f7] cursor-pointer'
+                "
+                :title="
+                  requirements.guards
+                    ? '已勾选大航海舰长（自动包含粉丝团），此项置灰不可选'
+                    : '要求拥有该 UP 主粉丝团勋章（支持设定最低等级或无限制）'
+                "
+              >
+                <input
+                  v-model="requirements.fansClub"
+                  type="checkbox"
+                  :disabled="requirements.guards"
+                  class="accent-[#7c7cf6] disabled:cursor-not-allowed"
+                />
+                <Heart class="w-4 h-4 shrink-0" />
+                <div class="min-w-0">
+                  <div class="text-xs font-bold leading-tight">粉丝团</div>
+                  <div
+                    v-if="requirements.guards"
+                    class="text-[9px] leading-tight mt-0.5"
+                  >
+                    舰长已包含
+                  </div>
+                  <div
+                    v-else
+                    class="text-[9px] opacity-70 leading-tight mt-0.5"
+                  >
+                    {{
+                      requirements.fansClub && normalizedFansClubMinLevel
+                        ? `≥ ${normalizedFansClubMinLevel} 级${requirements.fansClubRequireLighted ? " · 需点亮" : ""}`
+                        : requirements.fansClub &&
+                            requirements.fansClubRequireLighted
+                          ? "仅限灯牌点亮"
+                          : "默认含熄灭灯牌"
+                    }}
+                  </div>
+                </div>
+              </label>
+            </div>
+
+            <!-- 动态 / 视频模式：部分功能仅本人发布才能正常工作的提示 -->
+            <div
+              v-if="sourceMode !== 'global'"
+              class="rounded-2xl px-3.5 py-2.5 border text-[11px] leading-relaxed flex items-start gap-2 transition-colors"
+              :class="
+                (sourceMode === 'video' &&
+                  (requirements.danmaku ||
+                    requirements.likes ||
+                    requirements.followers)) ||
+                (sourceMode === 'dynamic' && requirements.followers)
+                  ? 'bg-amber-50/90 dark:bg-amber-500/12 border-amber-200/90 dark:border-amber-500/30 text-amber-800 dark:text-amber-200'
+                  : 'bg-[#f4f8ff] dark:bg-sky-500/10 border-[#dbe8fb] dark:border-sky-500/25 text-slate-600 dark:text-slate-300'
+              "
+            >
+              <AlertCircle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span v-if="sourceMode === 'dynamic'">
+                <strong>提示：</strong>受 B 站接口权限限制，<strong
+                  >「关注 UP 主」</strong
+                >的完整精准核验仅对<strong>本人发布的动态</strong>才能正常工作（非本人发布仅可查前
+                100 名粉丝及公开关注列表）；其余转发 / 评论 / 点赞 / 舰长 /
+                粉丝团不限本人。
+              </span>
+              <span v-else>
+                <strong>提示：</strong>受 B
+                站接口权限限制，<strong>「发送弹幕」「点赞视频」</strong>以及<strong
+                  >「关注 UP 主」</strong
+                >的完整精准核验仅对<strong>本人发布的视频</strong>才能正常工作（非本人账号无法读取他人视频的弹幕发送者与点赞列表）；评论
+                / 转发 / 舰长 / 粉丝团不限本人。
+              </span>
+            </div>
+
+            <!-- 抽选条件的粉丝团等级与点亮状态子配置 -->
+            <div
+              v-if="requirements.fansClub && !requirements.guards"
+              class="rounded-2xl p-3.5 bg-[#f4f3ff] dark:bg-indigo-500/12 border border-[#d6d4ff] dark:border-indigo-500/30 space-y-2.5"
+            >
+              <div class="flex items-center justify-between gap-3 flex-wrap">
+                <div class="flex items-center gap-2 text-xs">
+                  <Heart class="w-3.5 h-3.5 text-[#7c7cf6] shrink-0" />
+                  <span class="font-bold text-[#5353d9] dark:text-indigo-200">
+                    粉丝团等级门槛：
+                  </span>
+                  <span class="text-slate-500 dark:text-slate-400">≥</span>
+                  <input
+                    :value="requirements.fansClubMinLevel ?? ''"
+                    @input="
+                      handleSanitizeIntInput(
+                        'reqFansClub',
+                        ($event.target as HTMLInputElement).value,
+                      )
+                    "
+                    type="number"
+                    min="1"
+                    max="40"
+                    step="1"
+                    placeholder="不限"
+                    class="bento-input w-20 py-1 text-center text-xs font-bold tabular-nums"
+                  />
+                  <span class="text-[11px] text-slate-500 dark:text-slate-400">
+                    级（留空不限）
+                  </span>
+                </div>
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  <button
+                    type="button"
+                    @click="requirements.fansClubMinLevel = null"
+                    class="px-2.5 py-1 rounded-xl text-[11px] font-semibold transition-all cursor-pointer"
+                    :class="
+                      normalizedFansClubMinLevel === null
+                        ? 'bg-[#7c7cf6] text-white shadow-sm'
+                        : 'bg-white dark:bg-[#151d2e] text-slate-600 dark:text-slate-300 border border-[#dce6f5] dark:border-[#2a3956]'
+                    "
+                  >
+                    无限制
+                  </button>
+                  <button
+                    v-for="lv in [5, 10, 15, 20]"
+                    :key="lv"
+                    type="button"
+                    @click="requirements.fansClubMinLevel = lv"
+                    class="px-2.5 py-1 rounded-xl text-[11px] font-semibold transition-all cursor-pointer"
+                    :class="
+                      normalizedFansClubMinLevel === lv
+                        ? 'bg-[#7c7cf6] text-white shadow-sm'
+                        : 'bg-white dark:bg-[#151d2e] text-slate-600 dark:text-slate-300 border border-[#dce6f5] dark:border-[#2a3956]'
+                    "
+                  >
+                    ≥ {{ lv }} 级
+                  </button>
+                </div>
+              </div>
+
+              <label
+                class="flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer select-none pt-1 border-t border-indigo-200/60 dark:border-indigo-500/20"
+              >
+                <input
+                  v-model="requirements.fansClubRequireLighted"
+                  type="checkbox"
+                  class="accent-[#7c7cf6]"
+                />
+                <span class="font-semibold">要求灯牌处于点亮状态</span>
+                <span class="text-[10px] text-slate-400">
+                  （不勾选则无论点亮或熄灭均有效）
+                </span>
+              </label>
+            </div>
+          </section>
+        </div>
+
+        <!-- 卡片 4：本机过滤条件 + 免去条件 -->
+        <section class="bento-card p-6 space-y-4">
+          <div class="flex items-center justify-between gap-3 flex-wrap">
+            <div class="flex items-center gap-2.5">
+              <div
+                class="w-8 h-8 rounded-xl bg-emerald-50 dark:bg-emerald-500/18 text-emerald-600 dark:text-emerald-300 flex items-center justify-center"
+              >
+                <SlidersHorizontal class="w-4 h-4" />
+              </div>
+              <div>
+                <h2
+                  class="text-sm font-bold text-slate-800 dark:text-slate-100"
+                >
+                  4. 过滤条件与免去规则（三模式通用）
+                </h2>
+                <p class="text-[11px] text-slate-400">
+                  过滤后会自动弹出被筛除用户「头像 +
+                  昵称」审核窗口，确认后才进入抽选
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <!-- 四项基础过滤条件 -->
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <label
+              class="bento-tile p-4 flex items-start gap-3 cursor-pointer hover:border-[#b9d4f7]"
+            >
+              <input
+                v-model="filters.excludePureLotteryReposts"
+                type="checkbox"
+                class="accent-[#fb7299] mt-0.5"
+              />
+              <div class="space-y-1">
+                <div
+                  class="text-xs font-bold text-slate-700 dark:text-slate-200"
+                >
+                  近 5 条动态不全为转发抽奖
+                </div>
+                <p class="text-[11px] text-slate-400 leading-relaxed">
+                  拉取候选人最近 5 条动态，筛除全部为转发抽奖的纯羊毛号
+                </p>
+              </div>
+            </label>
+
+            <div class="bento-tile p-4 space-y-2.5">
+              <label class="flex items-center gap-2.5 cursor-pointer">
+                <input
+                  v-model="filters.enableMinLevel"
+                  type="checkbox"
+                  class="accent-[#4f8ff7]"
+                />
+                <span
+                  class="text-xs font-bold text-slate-700 dark:text-slate-200"
+                >
+                  账号等级不低于 LV.{{ filters.minLevel }}
+                </span>
+              </label>
+              <div class="flex items-center gap-1.5 pl-6 flex-wrap">
+                <button
+                  v-for="lv in [1, 2, 3, 4, 5, 6]"
+                  :key="lv"
+                  type="button"
+                  :disabled="!filters.enableMinLevel"
+                  @click="filters.minLevel = lv"
+                  class="px-2.5 py-1 rounded-xl text-[11px] font-bold transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  :class="
+                    filters.enableMinLevel && filters.minLevel === lv
+                      ? 'bg-[#4f8ff7] text-white shadow-sm'
+                      : 'bg-white dark:bg-[#151d2e] text-slate-600 dark:text-slate-300 border border-[#dce6f5] dark:border-[#2a3956]'
+                  "
+                >
+                  LV.{{ lv }}
+                </button>
+              </div>
+            </div>
+
+            <div class="bento-tile p-4 space-y-2.5">
+              <label class="flex items-center gap-2.5 cursor-pointer">
+                <input
+                  v-model="filters.enableFollowingLimit"
+                  type="checkbox"
+                  class="accent-[#4f8ff7]"
+                />
+                <span
+                  class="text-xs font-bold text-slate-700 dark:text-slate-200"
+                >
+                  已关注 UP 主数量限制
+                </span>
+              </label>
+              <div
+                class="grid grid-cols-2 gap-2.5 pl-6 text-xs"
+                :class="{
+                  'opacity-45 pointer-events-none':
+                    !filters.enableFollowingLimit,
+                }"
+              >
+                <div>
+                  <label class="block text-[10px] text-slate-400 mb-1">
+                    最少关注（留空不限）
+                  </label>
+                  <input
+                    v-model.number="filters.minFollowing"
+                    type="number"
+                    min="0"
+                    placeholder="不限"
+                    class="bento-input py-1.5 text-xs"
+                  />
+                </div>
+                <div>
+                  <label class="block text-[10px] text-slate-400 mb-1">
+                    最多关注（防狂关号）
+                  </label>
+                  <input
+                    v-model.number="filters.maxFollowing"
+                    type="number"
+                    min="0"
+                    placeholder="例如 1500"
+                    class="bento-input py-1.5 text-xs"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div class="bento-tile p-4 space-y-2.5">
+              <label class="flex items-center gap-2.5 cursor-pointer">
+                <input
+                  v-model="filters.enableFollowerLimit"
+                  type="checkbox"
+                  class="accent-[#4f8ff7]"
+                />
+                <span
+                  class="text-xs font-bold text-slate-700 dark:text-slate-200"
+                >
+                  账号粉丝数限制
+                </span>
+              </label>
+              <div
+                class="grid grid-cols-2 gap-2.5 pl-6 text-xs"
+                :class="{
+                  'opacity-45 pointer-events-none':
+                    !filters.enableFollowerLimit,
+                }"
+              >
+                <div>
+                  <label class="block text-[10px] text-slate-400 mb-1">
+                    最少粉丝（留空不限）
+                  </label>
+                  <input
+                    v-model.number="filters.minFollower"
+                    type="number"
+                    min="0"
+                    placeholder="例如 5"
+                    class="bento-input py-1.5 text-xs"
+                  />
+                </div>
+                <div>
+                  <label class="block text-[10px] text-slate-400 mb-1">
+                    最多粉丝（留空不限）
+                  </label>
+                  <input
+                    v-model.number="filters.maxFollower"
+                    type="number"
+                    min="0"
+                    placeholder="不限"
+                    class="bento-input py-1.5 text-xs"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 过滤免去条件（白名单保护） -->
+          <div
+            class="rounded-2xl p-4 bg-emerald-50/70 dark:bg-emerald-500/10 border border-emerald-200/80 dark:border-emerald-500/25 space-y-3 transition-opacity"
+            :class="{ 'opacity-60': !isLocalFilterEnabled }"
+          >
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <div class="flex items-center gap-2">
+                <ShieldCheck
+                  class="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0"
+                />
+                <span
+                  class="text-xs font-bold text-emerald-800 dark:text-emerald-200"
+                >
+                  过滤免去条件（满足任意项即直接保留，不被上述规则筛除）
+                </span>
+              </div>
+              <span
+                v-if="!isLocalFilterEnabled"
+                class="text-[10px] text-slate-400"
+              >
+                开启上方任意一项过滤条件后生效
+              </span>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <label
+                class="rounded-2xl p-3 bg-white/85 dark:bg-[#151d2e]/90 border border-emerald-200/70 dark:border-emerald-500/25 flex items-start gap-2.5 cursor-pointer hover:border-emerald-400 transition-colors"
+              >
+                <input
+                  v-model="filters.exemptGuards"
+                  type="checkbox"
+                  class="accent-emerald-500 mt-0.5"
+                />
+                <div class="space-y-0.5">
+                  <div
+                    class="text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5"
+                  >
+                    <Anchor class="w-3.5 h-3.5 text-amber-500" />
+                    <span>是该 UP 主的大航海舰长则保留</span>
+                  </div>
+                  <p class="text-[11px] text-slate-400">
+                    总督 / 提督 / 舰长成员免去全部过滤检查，直接入池
+                  </p>
+                </div>
+              </label>
+
+              <!-- 免去 2：粉丝团（勾选舰长时自动取消并置灰不可选；灯牌无论是否熄灭都算） -->
+              <div
+                class="rounded-2xl p-3 border space-y-2.5 transition-all"
+                :class="
+                  filters.exemptGuards
+                    ? 'bg-slate-100/80 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 opacity-55 cursor-not-allowed'
+                    : 'bg-white/85 dark:bg-[#151d2e]/90 border-emerald-200/70 dark:border-emerald-500/25'
+                "
+                :title="
+                  filters.exemptGuards
+                    ? '已勾选大航海舰长免去过滤（舰长已包含粉丝团），此项置灰不可选'
+                    : '拥有该 UP 主的粉丝团即直接保留（灯牌无论是否熄灭都算）'
+                "
+              >
+                <label
+                  class="flex items-start gap-2.5"
+                  :class="
+                    filters.exemptGuards
+                      ? 'cursor-not-allowed'
+                      : 'cursor-pointer'
+                  "
+                >
+                  <input
+                    v-model="filters.exemptFansClub"
+                    type="checkbox"
+                    :disabled="filters.exemptGuards"
+                    class="accent-emerald-500 mt-0.5 disabled:cursor-not-allowed"
+                  />
+                  <div class="space-y-0.5">
+                    <div
+                      class="text-xs font-bold flex items-center gap-1.5 flex-wrap"
+                      :class="
+                        filters.exemptGuards
+                          ? 'text-slate-400 dark:text-slate-500'
+                          : 'text-slate-700 dark:text-slate-200'
+                      "
+                    >
+                      <Heart class="w-3.5 h-3.5 text-[#7c7cf6]" />
+                      <span>拥有该 UP 主的粉丝团则保留</span>
+                      <span
+                        v-if="filters.exemptGuards"
+                        class="px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-slate-200/80 dark:bg-slate-700 text-slate-500 dark:text-slate-300"
+                      >
+                        舰长已包含
+                      </span>
+                    </div>
+                    <p class="text-[11px] text-slate-400">
+                      灯牌无论是否熄灭均算；可限制等级 ≥
+                      指定整数，留空则不限等级
+                    </p>
+                  </div>
+                </label>
+
+                <div
+                  class="pl-6 flex items-center gap-1.5 flex-wrap text-xs"
+                  :class="{
+                    'opacity-45 pointer-events-none':
+                      filters.exemptGuards || !filters.exemptFansClub,
+                  }"
+                >
+                  <span class="text-[11px] text-slate-500 dark:text-slate-400">
+                    等级 ≥
+                  </span>
+                  <input
+                    :value="filters.exemptFansClubMinLevel ?? ''"
+                    @input="
+                      handleSanitizeIntInput(
+                        'exemptFansClub',
+                        ($event.target as HTMLInputElement).value,
+                      )
+                    "
+                    type="number"
+                    min="1"
+                    max="40"
+                    step="1"
+                    placeholder="不限"
+                    class="bento-input w-18 py-1 text-center text-xs font-bold tabular-nums"
+                  />
+                  <span class="text-[11px] text-slate-500 dark:text-slate-400">
+                    级
+                  </span>
+                  <button
+                    type="button"
+                    @click="filters.exemptFansClubMinLevel = null"
+                    class="px-2 py-0.5 rounded-lg text-[10px] font-semibold cursor-pointer"
+                    :class="
+                      normalizedExemptFansClubMinLevel === null
+                        ? 'bg-emerald-500 text-white'
+                        : 'bg-[#f1f5fb] dark:bg-[#1e2a42] text-slate-500 dark:text-slate-300'
+                    "
+                  >
+                    不限
+                  </button>
+                  <button
+                    v-for="lv in [5, 10, 15]"
+                    :key="lv"
+                    type="button"
+                    @click="filters.exemptFansClubMinLevel = lv"
+                    class="px-2 py-0.5 rounded-lg text-[10px] font-semibold cursor-pointer"
+                    :class="
+                      normalizedExemptFansClubMinLevel === lv
+                        ? 'bg-emerald-500 text-white'
+                        : 'bg-[#f1f5fb] dark:bg-[#1e2a42] text-slate-500 dark:text-slate-300'
+                    "
+                  >
+                    ≥{{ lv }}
+                  </button>
+                </div>
+
+                <label
+                  class="pl-6 flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer select-none"
+                  :class="{
+                    'opacity-45 pointer-events-none':
+                      filters.exemptGuards || !filters.exemptFansClub,
+                  }"
+                >
+                  <input
+                    v-model="filters.exemptFansClubRequireLighted"
+                    type="checkbox"
+                    :disabled="filters.exemptGuards || !filters.exemptFansClub"
+                    class="accent-emerald-500 disabled:cursor-not-allowed"
+                  />
+                  <span class="font-semibold">要求灯牌处于点亮状态</span>
+                  <span class="text-[10px] text-slate-400">
+                    （不勾选则熄灭也算）
+                  </span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 卡片 5：本机 B 站 Cookie 凭证与非对称签名安全保护 -->
+        <section class="bento-card p-6 space-y-4">
+          <div class="flex items-center justify-between gap-3 flex-wrap">
+            <div class="flex items-center gap-2.5">
+              <div
+                class="w-8 h-8 rounded-xl bg-[#fdebf1] dark:bg-[#fb7299]/18 text-[#fb7299] flex items-center justify-center"
+              >
+                <KeyRound class="w-4 h-4" />
+              </div>
+              <div>
+                <h2
+                  class="text-sm font-bold text-slate-800 dark:text-slate-100"
+                >
+                  5. B 站登录态 / Cookie 凭证
+                </h2>
+                <p class="text-[11px] text-slate-400">
+                  仅授权域 biliselection.nanorocky.top 可经 ECDSA P-256 + 1
+                  秒混淆时间戳调用插件，绝不上传后端
+                </p>
+              </div>
+            </div>
+
+            <!-- 动态必填 / 可选状态标签 -->
+            <span
+              v-if="isCookieRequired"
+              class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-[#fdebf1] dark:bg-[#fb7299]/18 text-[#d94672] dark:text-[#ff98b6] border border-[#fac6d7] dark:border-[#fb7299]/35"
+            >
+              <Lock class="w-3 h-3" />
+              <span>
+                <template v-if="sourceMode === 'global'">
+                  必填 · 全局抽选直接调用当前登录账号
+                </template>
+                <template v-else>
+                  必填 · 已选
+                  {{
+                    cookieRequiredSelectedDims
+                      .map((d) => DIM_LABELS[d])
+                      .join("、")
+                  }}
+                </template>
+              </span>
+            </span>
+            <span
+              v-else
+              class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200/80 dark:border-emerald-500/30"
+            >
+              <ShieldCheck class="w-3.5 h-3.5" />
+              <span>可选 · 当前仅需公开榜单，可免 Cookie 直接运行</span>
+            </span>
+          </div>
+
+          <!-- 未安装/需升级 v1.2 安全桥接的引导 -->
+          <div
+            v-if="!bridgeV3Ready"
+            class="rounded-2xl p-3.5 bg-amber-50/90 dark:bg-amber-500/12 border border-amber-200/90 dark:border-amber-500/30 flex items-center justify-between gap-3 flex-wrap text-xs"
+          >
+            <div
+              class="flex items-center gap-2 text-amber-800 dark:text-amber-200"
+            >
+              <AlertCircle class="w-4 h-4 shrink-0" />
+              <span>
+                {{
+                  bridgeVersion
+                    ? `当前油猴桥接脚本为旧版 v${bridgeVersion}，请升级至 v1.2 以启用最新签名校验与缓存优化~`
+                    : "首次使用请先安装配套安全油猴脚本（Tampermonkey / ScriptCat），安装并刷新后即可直连 B 站~"
+                }}
+              </span>
+            </div>
+            <a
+              href="/meow-bili-bridge.user.js"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-[11px] font-bold bg-amber-500 text-white hover:brightness-105 transition-all shrink-0"
+            >
+              <Download class="w-3.5 h-3.5" />
+              <span>{{
+                bridgeVersion ? "立即升级至 v1.2" : "一键安装安全桥接 v1.2"
+              }}</span>
+            </a>
+          </div>
+
+          <!-- 推荐方式：无感调用浏览器已登录 B 站 Cookie 开关 -->
+          <div
+            class="rounded-2xl p-4 border transition-all space-y-3"
+            :class="
+              useBrowserCookie
+                ? 'bg-[#eef5ff]/85 dark:bg-sky-500/12 border-[#4f8ff7]'
+                : 'bento-tile'
+            "
+          >
+            <div class="flex items-center justify-between gap-4">
+              <div class="space-y-1 min-w-0">
+                <div
+                  class="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2 flex-wrap"
+                >
+                  <span>无感调用当前浏览器已登录的 B 站账号 Cookie</span>
+                  <span
+                    class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#fdebf1] dark:bg-[#fb7299]/20 text-[#e0527b] dark:text-[#ff98b6]"
+                  >
+                    推荐 · 免复制
+                  </span>
+                </div>
+                <p class="text-[11px] text-slate-500 dark:text-slate-400">
+                  开启后由签名验证通过的油猴脚本复用浏览器 bilibili.com 会话（含
+                  HttpOnly SESSDATA），网页 JS 无法读取您的原始 Cookie。
+                </p>
+              </div>
+
+              <button
+                type="button"
+                role="switch"
+                :aria-checked="useBrowserCookie"
+                @click="useBrowserCookie = !useBrowserCookie"
+                class="relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors cursor-pointer"
+                :class="
+                  useBrowserCookie
+                    ? 'bg-gradient-to-r from-[#fb7299] to-[#4f8ff7]'
+                    : 'bg-slate-300 dark:bg-slate-700'
+                "
+              >
+                <span
+                  class="inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition-transform"
+                  :class="useBrowserCookie ? 'translate-x-6' : 'translate-x-1'"
+                />
+              </button>
+            </div>
+
+            <!-- 开启开关后的本机账号实时检测结果 -->
+            <div
+              v-if="useBrowserCookie"
+              class="pt-2 border-t border-sky-200/60 dark:border-sky-500/20 flex items-center justify-between gap-3 flex-wrap"
+            >
+              <div
+                v-if="isCheckingAuth"
+                class="flex items-center gap-2 text-xs text-slate-500"
+              >
+                <Loader2 class="w-3.5 h-3.5 animate-spin text-[#4f8ff7]" />
+                <span
+                  >正在经非对称签名校验并检测浏览器 bilibili.com 登录态...</span
+                >
+              </div>
+
+              <div
+                v-else-if="authStatus?.isLogin"
+                class="flex items-center gap-2.5 min-w-0"
+              >
+                <UserAvatar
+                  :src="authStatus.face"
+                  :name="authStatus.uname"
+                  :uid="authStatus.uid"
+                  size-class="w-8 h-8 text-xs"
+                />
+                <div class="min-w-0 text-xs">
+                  <div
+                    class="font-bold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5 flex-wrap"
+                  >
+                    <CheckCircle2 class="w-3.5 h-3.5 shrink-0" />
+                    <span class="truncate">{{ authStatus.uname }}</span>
+                    <span class="text-[10px] font-mono opacity-80">
+                      UID {{ authStatus.uid }} · LV.{{ authStatus.level }}
+                    </span>
+                  </div>
+                  <div class="text-[10px] text-slate-400">
+                    若所抽动态/视频为该账号发布，关注校验、视频弹幕与收到的赞将自动启用
+                    UP 本人精准模式
+                  </div>
+                </div>
+              </div>
+
+              <div
+                v-else
+                class="flex items-center gap-2 text-xs text-amber-700 dark:text-amber-300 flex-wrap"
+              >
+                <AlertCircle class="w-3.5 h-3.5 shrink-0" />
+                <span>{{
+                  authCheckError ||
+                  "暂未检测到 B 站登录态，请先在同浏览器登录 bilibili.com"
+                }}</span>
+                <a
+                  href="https://www.bilibili.com/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="inline-flex items-center gap-1 underline font-semibold"
+                >
+                  <span>去登录 B 站</span>
+                  <ExternalLink class="w-3 h-3" />
+                </a>
+              </div>
+
+              <button
+                type="button"
+                :disabled="isCheckingAuth"
+                @click="verifyLocalAuth"
+                class="btn-ghost text-[11px] px-3 py-1 border border-sky-200 dark:border-sky-500/35 shrink-0"
+              >
+                <RefreshCw
+                  class="w-3 h-3"
+                  :class="{ 'animate-spin': isCheckingAuth }"
+                />
+                <span>重新检测</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 备选方式：手动填写 Cookie -->
+          <div v-if="!useBrowserCookie" class="bento-tile p-4 space-y-3">
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <label
+                class="text-xs font-bold text-slate-700 dark:text-slate-200"
+              >
+                或手动填写 B 站 Cookie（{{
+                  isCookieRequired ? "必填" : "可选"
+                }}，仅保存在本页内存，刷新即清除）
+              </label>
+              <div class="flex items-center gap-2">
+                <button
+                  type="button"
+                  @click="showManualCookieText = !showManualCookieText"
+                  class="text-[11px] text-slate-500 hover:text-[#4f8ff7] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <EyeOff v-if="showManualCookieText" class="w-3.5 h-3.5" />
+                  <Eye v-else class="w-3.5 h-3.5" />
+                  <span>{{ showManualCookieText ? "隐藏" : "显示" }}</span>
+                </button>
+                <button
+                  v-if="manualCookie.trim()"
+                  type="button"
+                  :disabled="isCheckingAuth"
+                  @click="verifyLocalAuth"
+                  class="text-[11px] font-semibold text-[#4f8ff7] hover:underline cursor-pointer"
+                >
+                  校验 Cookie
+                </button>
+                <button
+                  v-if="manualCookie.trim()"
+                  type="button"
+                  @click="manualCookie = ''"
+                  class="text-[11px] text-rose-500 hover:underline cursor-pointer"
+                >
+                  清空
+                </button>
+              </div>
+            </div>
+
+            <input
+              v-model="manualCookie"
+              :type="showManualCookieText ? 'text' : 'password'"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="粘贴包含 SESSDATA=...; DedeUserID=...; bili_jct=... 的完整 Cookie 字符串（或直接打开上方无感开关）"
+              class="bento-input text-xs font-mono"
+            />
+
+            <div
+              v-if="authStatus?.isLogin && !useBrowserCookie"
+              class="flex items-center gap-2 text-xs text-emerald-700 dark:text-emerald-300"
+            >
+              <CheckCircle2 class="w-3.5 h-3.5 shrink-0" />
+              <span>
+                校验通过：{{ authStatus.uname }}（UID {{ authStatus.uid }}）
+              </span>
+            </div>
+            <div
+              v-else-if="authCheckError && !useBrowserCookie"
+              class="flex items-center gap-2 text-xs text-rose-600 dark:text-rose-300"
+            >
+              <AlertCircle class="w-3.5 h-3.5 shrink-0" />
+              <span>{{ authCheckError }}</span>
+            </div>
+
+            <div class="pt-1 border-t border-[#e3ecf9] dark:border-[#24314a]">
+              <button
+                type="button"
+                @click="showCookieGuide = !showCookieGuide"
+                class="w-full flex items-center justify-between text-[11px] font-semibold text-[#4f8ff7] hover:opacity-85 cursor-pointer py-1"
+              >
+                <span
+                  >不知道怎么获取 B 站 Cookie？点此查看详细图文步骤指引</span
+                >
+                <ChevronUp v-if="showCookieGuide" class="w-3.5 h-3.5" />
+                <ChevronDown v-else class="w-3.5 h-3.5" />
+              </button>
+
+              <div
+                v-if="showCookieGuide"
+                class="mt-2 rounded-2xl p-3.5 bg-white/85 dark:bg-[#151d2e]/90 border border-[#dce6f5] dark:border-[#2a3956] text-[11px] text-slate-600 dark:text-slate-300 space-y-2 leading-relaxed"
+              >
+                <p class="font-semibold text-[#fb7299]">
+                  💡 最省事的方法：直接打开上方「无感调用当前浏览器已登录的 B
+                  站账号 Cookie」开关即可，完全不需要手动复制！
+                </p>
+                <p class="font-semibold text-slate-700 dark:text-slate-200">
+                  若需手动复制其他账号的 Cookie，请按以下 4 步操作：
+                </p>
+                <ol class="list-decimal list-inside space-y-1">
+                  <li>
+                    在浏览器打开
+                    <a
+                      href="https://www.bilibili.com/"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="text-[#4f8ff7] underline"
+                      >bilibili.com</a
+                    >
+                    并登录目标账号（抽关注 / 视频弹幕 / 视频点赞请登录 UP
+                    主本人账号）；
+                  </li>
+                  <li>
+                    按键盘
+                    <kbd
+                      class="px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-slate-700 font-mono text-[10px]"
+                      >F12</kbd
+                    >
+                    打开开发者工具，切到顶部
+                    <strong>「网络 / Network」</strong> 面板并筛选
+                    <strong>「Fetch/XHR」</strong>；
+                  </li>
+                  <li>
+                    刷新页面，点击任意一条发往
+                    <code class="font-mono text-[#4f8ff7]"
+                      >api.bilibili.com</code
+                    >
+                    的请求（例如 <code class="font-mono">nav</code>）；
+                  </li>
+                  <li>
+                    在右侧
+                    <strong
+                      >「标头 / Headers」→「请求标头 / Request Headers」</strong
+                    >
+                    中复制完整的 <code class="font-mono">Cookie:</code> 值（含
+                    <code class="font-mono">SESSDATA</code> 与
+                    <code class="font-mono">DedeUserID</code
+                    >）粘贴至上方输入框即可。
+                  </li>
+                </ol>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 错误提示 -->
+        <div
+          v-if="errorBanner"
+          class="rounded-2xl p-4 bg-rose-50 dark:bg-rose-500/15 border border-rose-200 dark:border-rose-500/30 text-xs text-rose-700 dark:text-rose-300 flex items-center gap-2.5"
+        >
+          <AlertCircle class="w-4 h-4 shrink-0" />
+          <span>{{ errorBanner }}</span>
+        </div>
+
+        <!-- 实时本机直连与过滤进度卡片 -->
+        <div
+          v-if="isCollecting && progressInfo"
+          class="bento-card p-5 space-y-3"
+        >
+          <div class="flex items-center justify-between gap-2 text-xs">
+            <span
+              class="inline-flex items-center gap-2 font-semibold text-slate-700 dark:text-slate-200"
+            >
+              <Loader2 class="w-4 h-4 animate-spin text-[#fb7299]" />
+              <span>{{ progressInfo.message }}</span>
+            </span>
+            <button
+              type="button"
+              @click="handleCancelCollect"
+              class="text-rose-500 hover:underline cursor-pointer"
+            >
+              取消
+            </button>
+          </div>
+          <div
+            class="w-full h-2 rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden"
+          >
+            <div
+              class="h-full bg-gradient-to-r from-[#fb7299] via-[#7c7cf6] to-[#38bdf8] transition-all duration-300"
+              :style="{
+                width: progressInfo.total
+                  ? `${Math.min(100, Math.max(8, Math.round((progressInfo.current / progressInfo.total) * 100)))}%`
+                  : '45%',
+              }"
+            />
+          </div>
+        </div>
+
+        <!-- 主确认动作按钮区 -->
+        <div class="flex flex-col items-center gap-2.5 pt-1">
+          <div class="flex items-center justify-center gap-3 flex-wrap">
+            <button
+              type="button"
+              :disabled="
+                isCollecting ||
+                !hasValidTargetForSubmit ||
+                requiredDims.length === 0
+              "
+              @click="handleStartCollect(false)"
+              class="btn-bili text-sm px-10 py-3.5"
+            >
+              <Loader2 v-if="isCollecting" class="w-4 h-4 animate-spin" />
+              <Sparkles v-else class="w-4 h-4" />
+              <span>{{
+                isCollecting
+                  ? "正在拉取数据与过滤..."
+                  : cachedPreview && missingDimsHint.length === 0
+                    ? "使用缓存 · 秒速进入过滤审核"
+                    : "确认规则 · 拉取数据与过滤"
+              }}</span>
+            </button>
+
+            <button
+              v-if="currentTargetCacheKey && cachedPreview && !isCollecting"
+              type="button"
+              :disabled="requiredDims.length === 0"
+              @click="handleStartCollect(true)"
+              class="btn-ghost text-xs px-5 py-3.5 border border-[#c7dcff] dark:border-sky-500/40 bg-white/80 dark:bg-[#172236] text-[#2e5ec4] dark:text-sky-300 font-bold"
+              title="忽略全部 1 小时缓存，重新拉取最新数据"
+            >
+              <RefreshCw class="w-4 h-4" />
+              <span>重新载入（忽略缓存）</span>
+            </button>
+          </div>
+
+          <p class="text-[11px] text-slate-400 dark:text-slate-500 text-center">
+            <template v-if="activeAuth.mode === 'browser'">
+              当前模式：无感使用浏览器登录态 · ECDSA P-256 1 秒签名直连
+            </template>
+            <template v-else-if="activeAuth.mode === 'manual'">
+              当前模式：手动填写 Cookie · ECDSA P-256 1 秒签名直连
+            </template>
+            <template v-else>
+              当前模式：无 Cookie 游客模式{{
+                isCookieRequired ? "（请先开启或填写 Cookie）" : ""
+              }}
+            </template>
+          </p>
+        </div>
+      </div>
+
+      <!-- ================= 视图 B：正式抽选与趣味筛人舞台 ================= -->
+      <DrawStage
+        v-else-if="stageDetail"
+        :detail="stageDetail"
+        :initial-pool="stagePool"
+        :target-winner-count="stageWinnerCount"
+        @back="currentView = 'setup'"
+      />
+    </main>
+
+    <!-- 过滤审核确认弹窗 -->
+    <FilteredReviewModal
+      :open="showReviewModal"
+      :total-before-filter="pendingTotalBeforeFilter"
+      :passed-count="pendingPassedPool.length"
+      :winner-count="pendingWinnerCount"
+      :winner-rule="winnerRule"
+      :filtered-out="pendingFilteredOut"
+      :exempted="pendingExempted"
+      :warnings="pendingWarnings"
+      :used-cache="pendingUsedCache"
+      :is-demo-mode="pendingIsDemo"
+      @confirm="handleConfirmReview"
+      @cancel="handleCancelReview"
+      @reload="handleReloadIgnoreCache"
+    />
+
+    <!-- 页脚 -->
+    <footer
+      class="py-5 px-4 text-center text-[11px] text-slate-400 dark:text-slate-500"
+    >
+      <span
+        >猫猫小破站抽选助手 · Copyright &copy; 2023{{
+          currentYear > 2023 ? ` - ${currentYear}` : ""
+        }}
+      </span>
+      <a href="https://nanorocky.top/" target="_blank" rel="noopener noreferrer"
+        >&nbsp;NanoRocky</a
+      >
+      <span> · </span>
+      <a
+        href="https://beian.miit.gov.cn"
+        target="_blank"
+        rel="noopener noreferrer"
+        >浙ICP备2024055100号</a
+      >
+      <span> · </span>
+      <a
+        href="https://beian.mps.gov.cn"
+        target="_blank"
+        rel="noopener noreferrer"
+        >浙公网安备33020602000992号</a
+      >
+      <span> · </span>
+      <a
+        href="https://icp.gov.moe/?keyword=20257739"
+        target="_blank"
+        rel="noopener noreferrer"
+        >萌ICP备20257739号</a
+      >
+    </footer>
+  </div>
+</template>

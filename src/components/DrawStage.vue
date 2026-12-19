@@ -1,0 +1,1489 @@
+<script setup lang="ts">
+/**
+ * ============================================================================
+ * 正式抽选与趣味筛人舞台 (DrawStage)
+ * ============================================================================
+ * 【核心玩法与动效设计】
+ * 1. 一步步「筛人（淘汰）」：
+ *    - 支持输入任意单轮筛除人数（附快捷按钮），聚光灯高速扫描头像阵后锁定淘汰名单并带飞出动画退场；
+ *    - 当剩余候选人数 <= 待抽选人数时，筛人按钮立即置灰禁用，且整个筛人面板带平滑动画自动隐藏！
+ * 2. 正式「抽选（揭晓中奖者）」：
+ *    - 全程使用浏览器密码学随机数 crypto.getRandomValues + 无偏 Fisher-Yates 算法；
+ *    - 多人中奖支持「逐个抽选（弹性减速老虎机聚光灯 + 樱花礼花）」与「一键全部抽出（错峰炫酷揭晓 + 盛大礼花）」。
+ * 3. 中奖荣耀台 & 审计导出：支持一键复制格式化中奖名单与导出完整 JSON 审计记录。
+ */
+import { ref, computed, watch, onMounted } from "vue";
+import {
+  Sparkles,
+  Trophy,
+  Scissors,
+  Wand2,
+  ArrowLeft,
+  Copy,
+  Check,
+  Download,
+  RotateCcw,
+  ExternalLink,
+  History,
+  Crown,
+  Users,
+  Timer,
+  Gauge,
+  FastForward,
+} from "@lucide/vue";
+import type {
+  CandidateProfile,
+  DynamicMeta,
+  EliminationRound,
+  WinnerRecord,
+} from "../types/lottery";
+import { secureSample, secureRandomInt } from "../utils/opus";
+import { launchCelebrationConfetti } from "../utils/confetti";
+import UserAvatar from "./UserAvatar.vue";
+
+const props = defineProps<{
+  detail: DynamicMeta;
+  initialPool: CandidateProfile[];
+  targetWinnerCount: number;
+}>();
+
+const emit = defineEmits<{
+  back: [];
+}>();
+
+const remainingPool = ref<CandidateProfile[]>([...props.initialPool]);
+const winners = ref<WinnerRecord[]>([]);
+const eliminationRounds = ref<EliminationRound[]>([]);
+
+const isAnimating = ref(false);
+const animationPhase = ref<"idle" | "eliminating" | "drawing">("idle");
+const spotlightUser = ref<CandidateProfile | null>(null);
+const spotlightUids = ref<Set<string>>(new Set());
+const leavingUids = ref<Set<string>>(new Set());
+const lastEliminatedBatch = ref<CandidateProfile[]>([]);
+const latestWinner = ref<WinnerRecord | null>(null);
+const showAllAvatars = ref(false);
+const showHistory = ref(false);
+const copiedNotice = ref(false);
+
+// ===== 可选自定义抽选与筛人节奏（默认 / 每跳 N 下 / 每 T 秒） =====
+type DrawPacingMode = "default" | "steps" | "seconds";
+const PACING_STORAGE_KEY = "meow_bili_draw_pacing";
+
+const pacingMode = ref<DrawPacingMode>("default");
+const pacingSteps = ref<number>(15);
+const pacingSeconds = ref<number>(2.5);
+const pacingStatusText = ref("");
+const skipRequested = ref(false);
+
+const effectivePacingSteps = computed(() => {
+  const n = Math.round(Number(pacingSteps.value) || 15);
+  return Math.min(120, Math.max(1, n));
+});
+
+const effectivePacingSeconds = computed(() => {
+  const s = Number(pacingSeconds.value);
+  if (!Number.isFinite(s) || s <= 0) return 2.5;
+  return Math.min(15, Math.max(0.3, Math.round(s * 10) / 10));
+});
+
+const pacingSummaryLabel = computed(() => {
+  if (pacingMode.value === "steps") {
+    return `每跳 ${effectivePacingSteps.value} 下锁定`;
+  }
+  if (pacingMode.value === "seconds") {
+    return `每 ${effectivePacingSeconds.value} 秒锁定`;
+  }
+  return "默认平滑节奏";
+});
+
+onMounted(() => {
+  try {
+    const raw = localStorage.getItem(PACING_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as {
+      mode?: DrawPacingMode;
+      steps?: number;
+      seconds?: number;
+    };
+    if (
+      parsed.mode === "default" ||
+      parsed.mode === "steps" ||
+      parsed.mode === "seconds"
+    ) {
+      pacingMode.value = parsed.mode;
+    }
+    if (typeof parsed.steps === "number" && Number.isFinite(parsed.steps)) {
+      pacingSteps.value = Math.min(120, Math.max(1, Math.round(parsed.steps)));
+    }
+    if (typeof parsed.seconds === "number" && Number.isFinite(parsed.seconds)) {
+      pacingSeconds.value = Math.min(
+        15,
+        Math.max(0.3, Math.round(parsed.seconds * 10) / 10),
+      );
+    }
+  } catch {
+    // 忽略本地配置读取异常
+  }
+});
+
+watch([pacingMode, pacingSteps, pacingSeconds], () => {
+  try {
+    localStorage.setItem(
+      PACING_STORAGE_KEY,
+      JSON.stringify({
+        mode: pacingMode.value,
+        steps: effectivePacingSteps.value,
+        seconds: effectivePacingSeconds.value,
+      }),
+    );
+  } catch {
+    // 忽略本地配置写入异常
+  }
+});
+
+function requestSkipAnimation() {
+  skipRequested.value = true;
+}
+
+const remainingToDraw = computed(() =>
+  Math.max(0, props.targetWinnerCount - winners.value.length),
+);
+
+/** 硬约束：剩余人数不大于待抽选人数时，不允许继续筛人并带动画隐藏筛人面板 */
+const maxEliminateNow = computed(() =>
+  Math.max(0, remainingPool.value.length - remainingToDraw.value),
+);
+
+const canEliminate = computed(
+  () => remainingToDraw.value > 0 && maxEliminateNow.value > 0,
+);
+
+const isAllDrawn = computed(() => remainingToDraw.value === 0);
+
+const eliminateInput = ref(
+  Math.min(5, Math.max(1, Math.floor(props.initialPool.length / 4) || 1)),
+);
+
+watch(maxEliminateNow, (maxVal) => {
+  if (maxVal > 0 && eliminateInput.value > maxVal) {
+    eliminateInput.value = maxVal;
+  } else if (maxVal > 0 && eliminateInput.value < 1) {
+    eliminateInput.value = 1;
+  }
+});
+
+const visibleCandidates = computed(() => {
+  if (showAllAvatars.value || remainingPool.value.length <= 72) {
+    return remainingPool.value;
+  }
+  // 候选池过大时先展示前 72 位 + 当前高亮/退场目标，保证 60fps 丝滑动画
+  const head = remainingPool.value.slice(0, 72);
+  const headSet = new Set(head.map((u) => u.uid));
+  const extras = remainingPool.value.filter(
+    (u) =>
+      !headSet.has(u.uid) &&
+      (spotlightUids.value.has(u.uid) || leavingUids.value.has(u.uid)),
+  );
+  return [...head, ...extras];
+});
+
+const totalEliminatedCount = computed(() =>
+  eliminationRounds.value.reduce((acc, r) => acc + r.removed.length, 0),
+);
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** 支持随时点击「跳过动画」中断等待的睡眠函数 */
+async function sleepInterruptible(ms: number): Promise<void> {
+  if (ms <= 0 || skipRequested.value) return;
+  const end = performance.now() + ms;
+  while (!skipRequested.value) {
+    const remain = end - performance.now();
+    if (remain <= 0) break;
+    await sleep(Math.min(remain, 50));
+  }
+}
+
+/** 抽取与上一跳尽量不同的展示候选，让每一次跳动清晰可见 */
+function pickSpotlightSample(
+  pool: CandidateProfile[],
+  sampleSize: number,
+  prevHeadUid: string | null,
+): CandidateProfile[] {
+  if (pool.length === 0) return [];
+  if (sampleSize <= 1) {
+    if (pool.length === 1) return [pool[0]];
+    let picked = pool[secureRandomInt(pool.length)];
+    for (let retry = 0; retry < 3 && picked.uid === prevHeadUid; retry++) {
+      picked = pool[secureRandomInt(pool.length)];
+    }
+    return [picked];
+  }
+  return secureSample(pool, Math.min(sampleSize, pool.length));
+}
+
+/**
+ * 统一聚光灯节奏引擎：
+ * - default：维持原有弹性减速曲线；
+ * - steps  ：严格跳满用户设定的 N 下后再锁定结果；
+ * - seconds：按缓出权重归一化到精确 T 秒后再锁定结果。
+ */
+async function runPacingSpotlight(options: {
+  pool: CandidateProfile[];
+  sampleSize: number;
+  defaultSteps: number;
+  defaultDelayFn: (stepIndex: number, totalSteps: number) => number;
+  prefixLabel?: string;
+}): Promise<void> {
+  const {
+    pool,
+    sampleSize,
+    defaultSteps,
+    defaultDelayFn,
+    prefixLabel = "",
+  } = options;
+  if (pool.length <= 1 || skipRequested.value) return;
+
+  let prevHeadUid: string | null = spotlightUser.value?.uid ?? null;
+
+  if (pacingMode.value === "steps") {
+    const total = effectivePacingSteps.value;
+    const speedScale = total > 40 ? Math.max(0.42, 40 / total) : 1;
+    for (let i = 0; i < total; i++) {
+      if (skipRequested.value) break;
+      const sample = pickSpotlightSample(pool, sampleSize, prevHeadUid);
+      prevHeadUid = sample[0]?.uid ?? null;
+      spotlightUser.value = sample[0] ?? null;
+      spotlightUids.value = new Set(sample.map((u) => u.uid));
+      pacingStatusText.value = `${prefixLabel}第 ${i + 1} / ${total} 跳`;
+      const progress = total > 1 ? i / (total - 1) : 1;
+      const delay =
+        total === 1
+          ? 180
+          : Math.max(
+              35,
+              Math.round((56 + progress * progress * 165) * speedScale),
+            );
+      await sleepInterruptible(delay);
+    }
+    return;
+  }
+
+  if (pacingMode.value === "seconds") {
+    const totalMs = Math.round(effectivePacingSeconds.value * 1000);
+    const totalTicks = Math.max(4, Math.min(90, Math.round(totalMs / 105)));
+    const weights: number[] = [];
+    let weightSum = 0;
+    for (let i = 0; i < totalTicks; i++) {
+      const p = totalTicks > 1 ? i / (totalTicks - 1) : 1;
+      const w = 0.55 + p * p * 1.85;
+      weights.push(w);
+      weightSum += w;
+    }
+    const endAt = performance.now() + totalMs;
+    for (let i = 0; i < totalTicks; i++) {
+      if (skipRequested.value) break;
+      const remainBefore = Math.max(0, endAt - performance.now());
+      if (remainBefore <= 10) break;
+      const sample = pickSpotlightSample(pool, sampleSize, prevHeadUid);
+      prevHeadUid = sample[0]?.uid ?? null;
+      spotlightUser.value = sample[0] ?? null;
+      spotlightUids.value = new Set(sample.map((u) => u.uid));
+      pacingStatusText.value = `${prefixLabel}倒计时 ${(remainBefore / 1000).toFixed(1)}s`;
+      const plannedDelay = Math.round((weights[i] / weightSum) * totalMs);
+      const stepDelay =
+        i === totalTicks - 1
+          ? Math.max(0, endAt - performance.now())
+          : Math.min(plannedDelay, Math.max(0, endAt - performance.now()));
+      await sleepInterruptible(stepDelay);
+    }
+    return;
+  }
+
+  // 默认平滑曲线
+  for (let i = 0; i < defaultSteps; i++) {
+    if (skipRequested.value) break;
+    const sample = pickSpotlightSample(pool, sampleSize, prevHeadUid);
+    prevHeadUid = sample[0]?.uid ?? null;
+    spotlightUser.value = sample[0] ?? null;
+    spotlightUids.value = new Set(sample.map((u) => u.uid));
+    pacingStatusText.value = prefixLabel
+      ? `${prefixLabel.replace(/\s*·\s*$/, "")}`
+      : "";
+    await sleepInterruptible(defaultDelayFn(i, defaultSteps));
+  }
+}
+
+function setEliminateQuick(count: number) {
+  const clamped = Math.min(maxEliminateNow.value, Math.max(1, count));
+  eliminateInput.value = clamped;
+}
+
+/** 趣味筛人动画：默认模式一次性光波淘汰；自定义次数/时长模式严格按设定节奏逐人筛除 */
+async function handleEliminate() {
+  if (isAnimating.value || !canEliminate.value) return;
+  const count = Math.min(
+    maxEliminateNow.value,
+    Math.max(1, Math.floor(eliminateInput.value || 1)),
+  );
+  if (count <= 0) return;
+
+  isAnimating.value = true;
+  skipRequested.value = false;
+  pacingStatusText.value = "";
+  animationPhase.value = "eliminating";
+  latestWinner.value = null;
+  lastEliminatedBatch.value = [];
+
+  try {
+    if (pacingMode.value !== "default") {
+      // 自定义「每跳 N 下 / 每 T 秒」：严格逐位按选定节奏筛除每个人
+      const eliminatedBatch: CandidateProfile[] = [];
+      for (let idx = 0; idx < count; idx++) {
+        const currentPool = remainingPool.value;
+        if (currentPool.length === 0) break;
+
+        if (skipRequested.value) {
+          const leftNeed = Math.min(
+            count - eliminatedBatch.length,
+            currentPool.length,
+          );
+          if (leftNeed > 0) {
+            const rest = secureSample(currentPool, leftNeed);
+            const restSet = new Set(rest.map((u) => u.uid));
+            spotlightUids.value = new Set();
+            leavingUids.value = restSet;
+            eliminatedBatch.push(...rest);
+            lastEliminatedBatch.value = [...eliminatedBatch];
+            spotlightUser.value = rest[0] ?? null;
+            pacingStatusText.value = `已快速筛除剩余 ${leftNeed} 人`;
+            await sleep(180);
+            remainingPool.value = currentPool.filter(
+              (u) => !restSet.has(u.uid),
+            );
+          }
+          break;
+        }
+
+        if (currentPool.length > 1) {
+          await runPacingSpotlight({
+            pool: currentPool,
+            sampleSize: 1,
+            defaultSteps: 12,
+            defaultDelayFn: (i) => 55 + i * 12,
+            prefixLabel: count > 1 ? `第 ${idx + 1}/${count} 位 · ` : "",
+          });
+        }
+
+        // 若在最后一次跳动中点击了跳过动画，立刻批量收尾剩余名额
+        if (skipRequested.value && count - eliminatedBatch.length > 1) {
+          const leftNeed = Math.min(
+            count - eliminatedBatch.length,
+            currentPool.length,
+          );
+          const rest = secureSample(currentPool, leftNeed);
+          const restSet = new Set(rest.map((u) => u.uid));
+          spotlightUids.value = new Set();
+          leavingUids.value = restSet;
+          eliminatedBatch.push(...rest);
+          lastEliminatedBatch.value = [...eliminatedBatch];
+          spotlightUser.value = rest[0] ?? null;
+          pacingStatusText.value = `已快速筛除剩余 ${leftNeed} 人`;
+          await sleep(180);
+          remainingPool.value = currentPool.filter((u) => !restSet.has(u.uid));
+          break;
+        }
+
+        const [victim] = secureSample(currentPool, 1);
+        if (!victim) break;
+
+        spotlightUids.value = new Set();
+        leavingUids.value = new Set([victim.uid]);
+        spotlightUser.value = victim;
+        eliminatedBatch.push(victim);
+        lastEliminatedBatch.value = [...eliminatedBatch];
+        pacingStatusText.value =
+          count > 1 ? `第 ${idx + 1}/${count} 位已筛除！` : "已筛除！";
+
+        const isLast = idx === count - 1;
+        await sleepInterruptible(isLast ? 560 : 380);
+
+        remainingPool.value = currentPool.filter((u) => u.uid !== victim.uid);
+        leavingUids.value = new Set();
+      }
+
+      if (eliminatedBatch.length > 0) {
+        eliminationRounds.value.unshift({
+          round: eliminationRounds.value.length + 1,
+          removed: eliminatedBatch,
+          remainingAfter: remainingPool.value.length,
+          timestamp: Date.now(),
+        });
+      }
+      return;
+    }
+
+    // 默认模式：一次性扫描光波 -> 锁定本轮淘汰名单 -> 卡片飞出退场
+    const pool = remainingPool.value;
+    await runPacingSpotlight({
+      pool,
+      sampleSize: Math.min(count, 6, pool.length),
+      defaultSteps: 12,
+      defaultDelayFn: (i) => 55 + i * 12,
+    });
+
+    const eliminated = secureSample(pool, count);
+    const elimSet = new Set(eliminated.map((u) => u.uid));
+    spotlightUids.value = new Set();
+    leavingUids.value = elimSet;
+    lastEliminatedBatch.value = eliminated;
+    spotlightUser.value = eliminated[0] ?? null;
+    pacingStatusText.value = "";
+
+    await sleep(skipRequested.value ? 180 : 660);
+
+    remainingPool.value = pool.filter((u) => !elimSet.has(u.uid));
+    eliminationRounds.value.unshift({
+      round: eliminationRounds.value.length + 1,
+      removed: eliminated,
+      remainingAfter: remainingPool.value.length,
+      timestamp: Date.now(),
+    });
+  } finally {
+    leavingUids.value = new Set();
+    spotlightUids.value = new Set();
+    spotlightUser.value = null;
+    pacingStatusText.value = "";
+    skipRequested.value = false;
+    animationPhase.value = "idle";
+    isAnimating.value = false;
+  }
+}
+
+/** 逐个抽选：按当前节奏滚动聚光灯 + 礼花庆贺 */
+async function handleDrawOne() {
+  if (
+    isAnimating.value ||
+    remainingToDraw.value <= 0 ||
+    remainingPool.value.length === 0
+  ) {
+    return;
+  }
+
+  isAnimating.value = true;
+  skipRequested.value = false;
+  pacingStatusText.value = "";
+  animationPhase.value = "drawing";
+  lastEliminatedBatch.value = [];
+
+  try {
+    const pool = remainingPool.value;
+    if (pool.length > 1) {
+      await runPacingSpotlight({
+        pool,
+        sampleSize: 1,
+        defaultSteps: 22,
+        defaultDelayFn: (i, total) => {
+          const p = i / total;
+          return Math.round(45 + p * p * 220);
+        },
+      });
+    }
+
+    const [lucky] = secureSample(pool, 1);
+    if (!lucky) return;
+
+    spotlightUser.value = lucky;
+    spotlightUids.value = new Set([lucky.uid]);
+    pacingStatusText.value = "";
+    await sleep(skipRequested.value ? 80 : 220);
+
+    const record: WinnerRecord = {
+      rank: winners.value.length + 1,
+      user: lucky,
+      drawnAt: Date.now(),
+    };
+    winners.value.push(record);
+    latestWinner.value = record;
+    remainingPool.value = pool.filter((u) => u.uid !== lucky.uid);
+
+    launchCelebrationConfetti(remainingToDraw.value === 0 ? "grand" : "normal");
+  } finally {
+    spotlightUids.value = new Set();
+    pacingStatusText.value = "";
+    skipRequested.value = false;
+    animationPhase.value = "idle";
+    isAnimating.value = false;
+  }
+}
+
+/** 一键全部抽出剩余中奖名额：默认错峰快抽；自定义次数/时长时按节奏逐个悬念揭晓 */
+async function handleDrawAll() {
+  if (
+    isAnimating.value ||
+    remainingToDraw.value <= 0 ||
+    remainingPool.value.length === 0
+  ) {
+    return;
+  }
+
+  isAnimating.value = true;
+  skipRequested.value = false;
+  pacingStatusText.value = "";
+  animationPhase.value = "drawing";
+  lastEliminatedBatch.value = [];
+
+  try {
+    const need = Math.min(remainingToDraw.value, remainingPool.value.length);
+
+    if (pacingMode.value !== "default") {
+      // 自定义「每跳 N 下 / 每 T 秒抽一人」：逐位按设定节奏依次抽出并触发礼花
+      for (let idx = 0; idx < need; idx++) {
+        const currentPool = remainingPool.value;
+        if (currentPool.length === 0) break;
+
+        if (!skipRequested.value && currentPool.length > 1) {
+          await runPacingSpotlight({
+            pool: currentPool,
+            sampleSize: 1,
+            defaultSteps: 12,
+            defaultDelayFn: (i) => 55 + i * 10,
+            prefixLabel: `第 ${idx + 1}/${need} 位 · `,
+          });
+        }
+
+        const [lucky] = secureSample(currentPool, 1);
+        if (!lucky) break;
+
+        const record: WinnerRecord = {
+          rank: winners.value.length + 1,
+          user: lucky,
+          drawnAt: Date.now(),
+        };
+        winners.value.push(record);
+        latestWinner.value = record;
+        spotlightUser.value = lucky;
+        spotlightUids.value = new Set([lucky.uid]);
+        pacingStatusText.value = `第 ${idx + 1}/${need} 位已锁定！`;
+        remainingPool.value = currentPool.filter((u) => u.uid !== lucky.uid);
+
+        const isLast = idx === need - 1;
+        if (isLast) {
+          launchCelebrationConfetti("grand");
+        } else if (!skipRequested.value) {
+          launchCelebrationConfetti("normal");
+          await sleepInterruptible(380);
+        } else {
+          await sleep(60);
+        }
+      }
+      return;
+    }
+
+    // 默认模式：多点聚光灯预热 -> 错峰快抽揭晓 + 盛大礼花
+    const pool = remainingPool.value;
+    await runPacingSpotlight({
+      pool,
+      sampleSize: Math.min(need, 8, pool.length),
+      defaultSteps: 16,
+      defaultDelayFn: (i) => 50 + i * 10,
+    });
+
+    const picked = secureSample(pool, need);
+    const pickedSet = new Set(picked.map((u) => u.uid));
+    spotlightUids.value = pickedSet;
+    pacingStatusText.value = "";
+
+    for (const lucky of picked) {
+      const record: WinnerRecord = {
+        rank: winners.value.length + 1,
+        user: lucky,
+        drawnAt: Date.now(),
+      };
+      winners.value.push(record);
+      latestWinner.value = record;
+      spotlightUser.value = lucky;
+      remainingPool.value = remainingPool.value.filter(
+        (u) => u.uid !== lucky.uid,
+      );
+      await sleep(skipRequested.value ? 50 : need > 8 ? 110 : 220);
+    }
+
+    launchCelebrationConfetti("grand");
+  } finally {
+    spotlightUids.value = new Set();
+    pacingStatusText.value = "";
+    skipRequested.value = false;
+    animationPhase.value = "idle";
+    isAnimating.value = false;
+  }
+}
+
+/** 重置本场抽选状态（不重拉接口，直接恢复当前入池候选人再抽一次） */
+function handleReplayStage() {
+  if (isAnimating.value) return;
+  remainingPool.value = [...props.initialPool];
+  winners.value = [];
+  eliminationRounds.value = [];
+  lastEliminatedBatch.value = [];
+  latestWinner.value = null;
+  spotlightUser.value = null;
+  spotlightUids.value = new Set();
+  leavingUids.value = new Set();
+}
+
+const targetMeta = computed(() => {
+  const mode = props.detail.sourceType ?? "dynamic";
+  if (mode === "video") {
+    const id = props.detail.bvid || `av${props.detail.aid || ""}`;
+    return {
+      modeLabel: "视频",
+      badgeText: `视频 ${id}`,
+      href: `https://www.bilibili.com/video/${id}`,
+      copyPrefix: `🎉 哔哩哔哩视频 ${id}`,
+      fileSuffix: id,
+    };
+  }
+  if (mode === "global") {
+    return {
+      modeLabel: "全局",
+      badgeText: `全局 · UID ${props.detail.upMid}`,
+      href: `https://space.bilibili.com/${props.detail.upMid}`,
+      copyPrefix: `🎉 哔哩哔哩 UP 主 ${props.detail.upName} (UID: ${props.detail.upMid}) 全局`,
+      fileSuffix: `global-${props.detail.upMid}`,
+    };
+  }
+  const cleanOpus = props.detail.opusId.replace(/^dynamic:/, "");
+  return {
+    modeLabel: "动态",
+    badgeText: `Opus ${cleanOpus}`,
+    href: `https://www.bilibili.com/opus/${cleanOpus}`,
+    copyPrefix: `🎉 哔哩哔哩动态 ${cleanOpus}`,
+    fileSuffix: cleanOpus,
+  };
+});
+
+/** 一键复制中奖名单（可直接粘贴发 B 站动态公布） */
+async function handleCopyWinners() {
+  if (winners.value.length === 0) return;
+  const lines = [
+    `${targetMeta.value.copyPrefix} 抽奖结果（共 ${winners.value.length} 位）`,
+    ...winners.value.map(
+      (w) =>
+        `${w.rank}. @${w.user.uname} (UID: ${w.user.uid}) https://space.bilibili.com/${w.user.uid}`,
+    ),
+  ];
+  try {
+    await navigator.clipboard.writeText(lines.join("\n"));
+    copiedNotice.value = true;
+    setTimeout(() => {
+      copiedNotice.value = false;
+    }, 2200);
+  } catch {
+    // 剪贴板不可用时静默忽略
+  }
+}
+
+/** 导出完整中奖与筛人审计 JSON */
+function handleExportJson() {
+  const report = {
+    sourceType: props.detail.sourceType ?? "dynamic",
+    target: targetMeta.value.badgeText,
+    opusId: props.detail.opusId,
+    bvid: props.detail.bvid,
+    upName: props.detail.upName,
+    upMid: props.detail.upMid,
+    initialPoolCount: props.initialPool.length,
+    targetWinnerCount: props.targetWinnerCount,
+    exportedAt: new Date().toISOString(),
+    winners: winners.value.map((w) => ({
+      rank: w.rank,
+      uid: w.user.uid,
+      uname: w.user.uname,
+      level: w.user.level,
+      drawnAt: new Date(w.drawnAt).toISOString(),
+    })),
+    eliminationRounds: eliminationRounds.value.map((r) => ({
+      round: r.round,
+      removedCount: r.removed.length,
+      remainingAfter: r.remainingAfter,
+      removed: r.removed.map((u) => ({ uid: u.uid, uname: u.uname })),
+    })),
+  };
+  const blob = new Blob([JSON.stringify(report, null, 2)], {
+    type: "application/json;charset=utf-8",
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `meow-bili-lottery-${targetMeta.value.fileSuffix}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+</script>
+
+<template>
+  <div class="space-y-5">
+    <!-- 顶部动态/视频/全局概览与状态条 -->
+    <div
+      class="bento-card p-5 flex flex-col md:flex-row md:items-center justify-between gap-4"
+    >
+      <div class="flex items-center gap-3.5 min-w-0">
+        <UserAvatar
+          :src="detail.upAvatar"
+          :name="detail.upName"
+          :uid="detail.upMid"
+          size-class="w-12 h-12 text-base"
+        />
+        <div class="min-w-0">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span
+              class="text-sm font-bold text-slate-800 dark:text-slate-100 truncate"
+            >
+              {{ detail.upName }}
+            </span>
+            <a
+              :href="targetMeta.href"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-mono bg-[#eaf1fc] dark:bg-sky-500/15 text-[#3b76e5] dark:text-sky-300 hover:underline"
+            >
+              <span>{{ targetMeta.badgeText }}</span>
+              <ExternalLink class="w-3 h-3" />
+            </a>
+          </div>
+          <p
+            v-if="detail.textSnippet"
+            class="text-xs text-slate-500 dark:text-slate-400 truncate mt-1 max-w-xl"
+          >
+            {{ detail.textSnippet }}
+          </p>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2 shrink-0 flex-wrap">
+        <button
+          type="button"
+          :disabled="isAnimating"
+          @click="handleReplayStage"
+          class="btn-ghost text-xs border border-[#dce6f5] dark:border-[#293855]"
+        >
+          <RotateCcw class="w-3.5 h-3.5" />
+          <span>重置本场</span>
+        </button>
+        <button
+          type="button"
+          :disabled="isAnimating"
+          @click="emit('back')"
+          class="btn-ghost text-xs border border-[#dce6f5] dark:border-[#293855]"
+        >
+          <ArrowLeft class="w-3.5 h-3.5" />
+          <span>返回改规则</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- 主舞台双栏布局：左侧主互动与候选头像阵，右侧中奖荣耀台 -->
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+      <!-- 左侧 8 栏：中央聚光灯舞台 + 筛人/抽选控制 + 候选头像墙 -->
+      <div class="lg:col-span-8 space-y-5">
+        <!-- 1. 实时聚光灯展示框 -->
+        <div
+          class="bento-card p-6 relative overflow-hidden bg-gradient-to-br from-white via-[#fdf7fa] to-[#f2f7ff] dark:from-[#151d2e] dark:via-[#1a1930] dark:to-[#131d33]"
+        >
+          <!-- 顶部四格数字状态 -->
+          <div class="grid grid-cols-4 gap-2 mb-5">
+            <div class="bento-tile py-2 px-3 text-center">
+              <div class="text-[10px] text-slate-400">当前剩余池</div>
+              <div
+                class="text-lg font-extrabold text-slate-800 dark:text-slate-100 tabular-nums"
+              >
+                {{ remainingPool.length }}
+              </div>
+            </div>
+            <div class="bento-tile py-2 px-3 text-center">
+              <div class="text-[10px] text-slate-400">计划抽选</div>
+              <div class="text-lg font-extrabold text-[#fb7299] tabular-nums">
+                {{ targetWinnerCount }}
+              </div>
+            </div>
+            <div class="bento-tile py-2 px-3 text-center">
+              <div class="text-[10px] text-slate-400">已揭晓中奖</div>
+              <div
+                class="text-lg font-extrabold text-emerald-600 dark:text-emerald-400 tabular-nums"
+              >
+                {{ winners.length }}
+              </div>
+            </div>
+            <div class="bento-tile py-2 px-3 text-center">
+              <div class="text-[10px] text-slate-400">累计筛除</div>
+              <div
+                class="text-lg font-extrabold text-slate-500 dark:text-slate-400 tabular-nums"
+              >
+                {{ totalEliminatedCount }}
+              </div>
+            </div>
+          </div>
+
+          <!-- 中央动态聚光灯窗口 -->
+          <div
+            class="rounded-[22px] border border-[#f5d2df] dark:border-[#372c4e] bg-white/85 dark:bg-[#101728]/85 px-6 py-7 text-center min-h-[176px] flex flex-col items-center justify-center relative"
+          >
+            <!-- 正在滚轮抽奖或筛人 -->
+            <template v-if="isAnimating && spotlightUser">
+              <div
+                class="flex items-center justify-center gap-2 flex-wrap mb-3"
+              >
+                <div
+                  class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold"
+                  :class="
+                    animationPhase === 'eliminating'
+                      ? 'bg-rose-100 text-rose-600 dark:bg-rose-500/20 dark:text-rose-300'
+                      : 'bg-[#fdebf1] text-[#e0527b] dark:bg-[#fb7299]/20 dark:text-[#ff98b6]'
+                  "
+                >
+                  <Sparkles class="w-3.5 h-3.5 animate-spin" />
+                  <span>
+                    {{
+                      animationPhase === "eliminating"
+                        ? "聚光灯锁定本轮筛除目标中..."
+                        : "幸运转盘抽选中..."
+                    }}
+                  </span>
+                  <span
+                    v-if="pacingStatusText"
+                    class="ml-1 px-2 py-0.5 rounded-full bg-white/75 dark:bg-black/25 font-mono text-[10px]"
+                  >
+                    {{ pacingStatusText }}
+                  </span>
+                </div>
+                <button
+                  v-if="!skipRequested"
+                  type="button"
+                  @click="requestSkipAnimation"
+                  class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-semibold bg-slate-100 dark:bg-white/10 text-slate-500 dark:text-slate-300 hover:text-[#fb7299] transition-colors cursor-pointer"
+                  title="跳过当前等待，立即揭晓本轮结果"
+                >
+                  <FastForward class="w-3 h-3" />
+                  <span>跳过动画</span>
+                </button>
+              </div>
+              <div class="flex items-center gap-3.5">
+                <UserAvatar
+                  :src="spotlightUser.avatar"
+                  :name="spotlightUser.uname"
+                  :uid="spotlightUser.uid"
+                  size-class="w-16 h-16 text-xl spotlight-active"
+                />
+                <div class="text-left">
+                  <div
+                    class="text-lg font-extrabold text-slate-800 dark:text-slate-100"
+                  >
+                    {{ spotlightUser.uname }}
+                  </div>
+                  <div class="text-xs font-mono text-slate-400">
+                    UID {{ spotlightUser.uid }}
+                  </div>
+                </div>
+              </div>
+            </template>
+
+            <!-- 刚揭晓的中奖者特写 -->
+            <template v-else-if="latestWinner">
+              <div
+                :key="latestWinner.user.uid"
+                class="animate-winner-reveal flex flex-col items-center gap-2.5"
+              >
+                <span
+                  class="inline-flex items-center gap-1 px-3 py-0.5 rounded-full text-[11px] font-bold bg-gradient-to-r from-[#fb7299] to-[#7c7cf6] text-white shadow-sm"
+                >
+                  <Crown class="w-3.5 h-3.5" />
+                  <span>第 {{ latestWinner.rank }} 位中奖幸运儿诞生啦喵！</span>
+                </span>
+                <div class="flex items-center gap-3.5 mt-1">
+                  <UserAvatar
+                    :src="latestWinner.user.avatar"
+                    :name="latestWinner.user.uname"
+                    :uid="latestWinner.user.uid"
+                    size-class="w-16 h-16 text-xl ring-4 ring-[#fb7299]/40"
+                  />
+                  <div class="text-left">
+                    <div
+                      class="text-xl font-extrabold text-slate-800 dark:text-slate-100"
+                    >
+                      {{ latestWinner.user.uname }}
+                    </div>
+                    <div class="text-xs font-mono text-slate-400">
+                      UID {{ latestWinner.user.uid }}
+                      <span
+                        v-if="latestWinner.user.level !== null"
+                        class="ml-1.5 text-[#4f8ff7]"
+                      >
+                        LV.{{ latestWinner.user.level }}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </template>
+
+            <!-- 刚完成一轮筛人的退场汇报 -->
+            <template v-else-if="lastEliminatedBatch.length > 0">
+              <div class="space-y-2.5 w-full">
+                <div
+                  class="text-xs font-semibold text-slate-500 dark:text-slate-400"
+                >
+                  第 {{ eliminationRounds[0]?.round }} 轮已筛除
+                  <strong class="text-rose-500">{{
+                    lastEliminatedBatch.length
+                  }}</strong>
+                  人，池内剩余
+                  <strong class="text-slate-800 dark:text-slate-100">{{
+                    remainingPool.length
+                  }}</strong>
+                  人
+                </div>
+                <div class="flex items-center justify-center flex-wrap gap-1.5">
+                  <div
+                    v-for="u in lastEliminatedBatch.slice(0, 12)"
+                    :key="u.uid"
+                    class="inline-flex items-center gap-1.5 px-2 py-1 rounded-full bg-slate-100 dark:bg-white/8 text-[11px] text-slate-500 dark:text-slate-400"
+                  >
+                    <UserAvatar
+                      :src="u.avatar"
+                      :name="u.uname"
+                      :uid="u.uid"
+                      size-class="w-5 h-5 text-[9px] grayscale"
+                    />
+                    <span class="max-w-[84px] truncate">{{ u.uname }}</span>
+                  </div>
+                  <span
+                    v-if="lastEliminatedBatch.length > 12"
+                    class="text-[11px] text-slate-400"
+                  >
+                    +{{ lastEliminatedBatch.length - 12 }} 人
+                  </span>
+                </div>
+              </div>
+            </template>
+
+            <!-- 初始待机态 -->
+            <template v-else>
+              <div
+                class="w-12 h-12 rounded-2xl bg-[#fdebf1] dark:bg-[#fb7299]/18 text-[#fb7299] flex items-center justify-center mb-2.5"
+              >
+                <Wand2 class="w-6 h-6" />
+              </div>
+              <p class="text-sm font-bold text-slate-700 dark:text-slate-200">
+                候选池已就绪，随时可以开始筛人或抽选喵~
+              </p>
+              <p class="text-xs text-slate-400 mt-1">
+                全程使用浏览器密码学随机数 crypto.getRandomValues 公平无偏抽取
+              </p>
+            </template>
+          </div>
+
+          <!-- 2. 可选自定义动效节奏（默认 / 每跳 N 下 / 每 T 秒） -->
+          <div v-if="!isAllDrawn" class="mt-5 bento-tile p-3.5 space-y-2.5">
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <div class="flex items-center gap-2">
+                <Gauge class="w-4 h-4 text-[#fb7299]" />
+                <span
+                  class="text-xs font-bold text-slate-700 dark:text-slate-200"
+                >
+                  抽选 / 筛人节奏
+                </span>
+                <span class="text-[11px] text-slate-400 hidden sm:inline">
+                  （{{ pacingSummaryLabel }}）
+                </span>
+              </div>
+
+              <div
+                class="inline-flex items-center gap-1 p-1 rounded-xl bg-white/90 dark:bg-[#121a2a] border border-[#dce6f5] dark:border-[#293855]"
+              >
+                <button
+                  type="button"
+                  :disabled="isAnimating"
+                  @click="pacingMode = 'default'"
+                  class="px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer disabled:opacity-45"
+                  :class="
+                    pacingMode === 'default'
+                      ? 'bg-[#fb7299] text-white shadow-sm'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                  "
+                >
+                  默认
+                </button>
+                <button
+                  type="button"
+                  :disabled="isAnimating"
+                  @click="pacingMode = 'steps'"
+                  class="px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer disabled:opacity-45"
+                  :class="
+                    pacingMode === 'steps'
+                      ? 'bg-[#7c7cf6] text-white shadow-sm'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                  "
+                >
+                  按次数
+                </button>
+                <button
+                  type="button"
+                  :disabled="isAnimating"
+                  @click="pacingMode = 'seconds'"
+                  class="px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer disabled:opacity-45"
+                  :class="
+                    pacingMode === 'seconds'
+                      ? 'bg-[#4f8ff7] text-white shadow-sm'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                  "
+                >
+                  按时长
+                </button>
+              </div>
+            </div>
+
+            <!-- 按次数子选项：每跳 N 下抽/筛 1 人 -->
+            <div
+              v-if="pacingMode === 'steps'"
+              class="pt-2 border-t border-[#e3ecf9] dark:border-[#24314a] flex items-center justify-between gap-2.5 flex-wrap text-xs"
+            >
+              <div class="flex items-center gap-2">
+                <span class="text-slate-500 dark:text-slate-400">每跳</span>
+                <input
+                  v-model.number="pacingSteps"
+                  type="number"
+                  min="1"
+                  max="120"
+                  step="1"
+                  :disabled="isAnimating"
+                  class="bento-input w-20 py-1 text-center text-xs font-bold tabular-nums"
+                />
+                <span class="text-slate-500 dark:text-slate-400">
+                  下抽 / 筛 1 人
+                </span>
+              </div>
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <button
+                  v-for="preset in [6, 12, 20, 36]"
+                  :key="preset"
+                  type="button"
+                  :disabled="isAnimating"
+                  @click="pacingSteps = preset"
+                  class="px-2.5 py-1 rounded-xl text-[11px] font-semibold transition-all cursor-pointer disabled:opacity-40"
+                  :class="
+                    effectivePacingSteps === preset
+                      ? 'bg-[#7c7cf6] text-white shadow-sm'
+                      : 'bg-white dark:bg-[#151d2e] border border-[#dce6f5] dark:border-[#2a3956] text-slate-600 dark:text-slate-300 hover:border-[#7c7cf6]'
+                  "
+                >
+                  {{ preset }} 下
+                </button>
+              </div>
+            </div>
+
+            <!-- 按时长子选项：每 T 秒抽/筛 1 人 -->
+            <div
+              v-else-if="pacingMode === 'seconds'"
+              class="pt-2 border-t border-[#e3ecf9] dark:border-[#24314a] flex items-center justify-between gap-2.5 flex-wrap text-xs"
+            >
+              <div class="flex items-center gap-2">
+                <Timer class="w-3.5 h-3.5 text-[#4f8ff7]" />
+                <span class="text-slate-500 dark:text-slate-400">每</span>
+                <input
+                  v-model.number="pacingSeconds"
+                  type="number"
+                  min="0.3"
+                  max="15"
+                  step="0.5"
+                  :disabled="isAnimating"
+                  class="bento-input w-20 py-1 text-center text-xs font-bold tabular-nums"
+                />
+                <span class="text-slate-500 dark:text-slate-400">
+                  秒抽 / 筛 1 人
+                </span>
+              </div>
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <button
+                  v-for="sec in [1, 2, 3, 5]"
+                  :key="sec"
+                  type="button"
+                  :disabled="isAnimating"
+                  @click="pacingSeconds = sec"
+                  class="px-2.5 py-1 rounded-xl text-[11px] font-semibold transition-all cursor-pointer disabled:opacity-40"
+                  :class="
+                    effectivePacingSeconds === sec
+                      ? 'bg-[#4f8ff7] text-white shadow-sm'
+                      : 'bg-white dark:bg-[#151d2e] border border-[#dce6f5] dark:border-[#2a3956] text-slate-600 dark:text-slate-300 hover:border-[#4f8ff7]'
+                  "
+                >
+                  {{ sec }} 秒
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3. 一步步「筛人」控制面板：剩余人数 <= 待抽选人数时自动置灰并以平滑动画隐藏 -->
+          <transition name="elim-collapse">
+            <div v-if="canEliminate" class="mt-5 bento-tile p-4 space-y-3">
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <div class="flex items-center gap-2">
+                  <Scissors class="w-4 h-4 text-[#7c7cf6]" />
+                  <span
+                    class="text-xs font-bold text-slate-700 dark:text-slate-200"
+                  >
+                    趣味淘汰 · 一步步筛人
+                  </span>
+                  <span class="text-[11px] text-slate-400">
+                    （本轮最多可筛 {{ maxEliminateNow }} 人）
+                  </span>
+                </div>
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  <button
+                    v-for="preset in [1, 5, 10]"
+                    :key="preset"
+                    type="button"
+                    :disabled="isAnimating || !canEliminate"
+                    @click="setEliminateQuick(preset)"
+                    class="px-2.5 py-1 rounded-xl text-[11px] font-medium bg-white dark:bg-[#151d2e] border border-[#dce6f5] dark:border-[#2a3956] hover:border-[#7c7cf6] text-slate-600 dark:text-slate-300 cursor-pointer disabled:opacity-40"
+                  >
+                    筛 {{ preset }} 人
+                  </button>
+                  <button
+                    type="button"
+                    :disabled="
+                      isAnimating || !canEliminate || maxEliminateNow < 2
+                    "
+                    @click="setEliminateQuick(Math.ceil(maxEliminateNow / 2))"
+                    class="px-2.5 py-1 rounded-xl text-[11px] font-medium bg-white dark:bg-[#151d2e] border border-[#dce6f5] dark:border-[#2a3956] hover:border-[#7c7cf6] text-slate-600 dark:text-slate-300 cursor-pointer disabled:opacity-40"
+                  >
+                    筛一半
+                  </button>
+                  <button
+                    type="button"
+                    :disabled="isAnimating || !canEliminate"
+                    @click="setEliminateQuick(maxEliminateNow)"
+                    class="px-2.5 py-1 rounded-xl text-[11px] font-medium bg-[#eeecff] dark:bg-indigo-500/18 border border-[#d6d2ff] dark:border-indigo-400/30 text-[#5b5ce6] dark:text-indigo-300 cursor-pointer disabled:opacity-40"
+                  >
+                    筛至刚好剩 {{ remainingToDraw }} 人
+                  </button>
+                </div>
+              </div>
+
+              <div class="flex items-center gap-2.5">
+                <input
+                  v-model.number="eliminateInput"
+                  type="number"
+                  min="1"
+                  :max="maxEliminateNow"
+                  :disabled="isAnimating || !canEliminate"
+                  class="bento-input w-28 py-2 text-xs text-center font-bold tabular-nums"
+                />
+                <span class="text-xs text-slate-500 dark:text-slate-400">
+                  位候选人
+                </span>
+                <button
+                  type="button"
+                  :disabled="isAnimating || !canEliminate"
+                  @click="handleEliminate"
+                  class="btn-sky text-xs py-2 px-5 ml-auto"
+                >
+                  <Scissors class="w-3.5 h-3.5" />
+                  <span
+                    >筛除
+                    {{
+                      Math.min(
+                        maxEliminateNow,
+                        Math.max(1, eliminateInput || 1),
+                      )
+                    }}
+                    人</span
+                  >
+                </button>
+              </div>
+            </div>
+          </transition>
+
+          <!-- 当剩余人数不大于抽选人数时的友好过渡提示 -->
+          <div
+            v-if="!canEliminate && !isAllDrawn"
+            class="mt-4 px-4 py-2.5 rounded-2xl bg-emerald-50/90 dark:bg-emerald-500/12 border border-emerald-200/80 dark:border-emerald-500/25 text-xs text-emerald-700 dark:text-emerald-300 text-center font-medium"
+          >
+            剩余 {{ remainingPool.length }} 人已不大于待抽选名额（{{
+              remainingToDraw
+            }}
+            人），筛人按钮已自动收起，可直接揭晓全部中奖者喵~
+          </div>
+
+          <!-- 3. 正式抽选动作按钮栏 -->
+          <div class="mt-5 flex items-center justify-center gap-3 flex-wrap">
+            <template v-if="!isAllDrawn">
+              <button
+                type="button"
+                :disabled="isAnimating || remainingPool.length === 0"
+                @click="handleDrawOne"
+                class="btn-bili text-sm px-6 py-3"
+              >
+                <Sparkles class="w-4 h-4" />
+                <span>
+                  {{
+                    remainingToDraw === 1
+                      ? "揭晓最后 1 位幸运儿"
+                      : "逐个抽选 · 抽 1 位"
+                  }}
+                </span>
+              </button>
+
+              <button
+                v-if="remainingToDraw > 1"
+                type="button"
+                :disabled="isAnimating || remainingPool.length === 0"
+                @click="handleDrawAll"
+                class="btn-sky text-sm px-6 py-3"
+              >
+                <Trophy class="w-4 h-4" />
+                <span>
+                  {{
+                    pacingMode === "default"
+                      ? "一键全部抽出"
+                      : "按节奏全部抽出"
+                  }}（剩余 {{ remainingToDraw }} 位）
+                </span>
+              </button>
+            </template>
+
+            <template v-else>
+              <button
+                type="button"
+                @click="handleCopyWinners"
+                class="btn-bili text-xs px-5 py-2.5"
+              >
+                <Check v-if="copiedNotice" class="w-4 h-4" />
+                <Copy v-else class="w-4 h-4" />
+                <span>{{
+                  copiedNotice ? "已复制中奖名单喵~" : "一键复制中奖名单"
+                }}</span>
+              </button>
+              <button
+                type="button"
+                @click="handleExportJson"
+                class="btn-sky text-xs px-5 py-2.5"
+              >
+                <Download class="w-4 h-4" />
+                <span>导出完整审计 JSON</span>
+              </button>
+            </template>
+          </div>
+        </div>
+
+        <!-- 4. 实时候选人头像墙（本地加载 B 站头像，带聚光灯与飞出动画） -->
+        <div class="bento-card p-5 space-y-3.5">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <div class="flex items-center gap-2">
+              <Users class="w-4 h-4 text-[#4f8ff7]" />
+              <h3 class="text-sm font-bold text-slate-800 dark:text-slate-100">
+                候选人头像阵（剩余 {{ remainingPool.length }} 人）
+              </h3>
+            </div>
+            <button
+              v-if="remainingPool.length > 72"
+              type="button"
+              @click="showAllAvatars = !showAllAvatars"
+              class="text-xs text-[#4f8ff7] hover:underline cursor-pointer"
+            >
+              {{
+                showAllAvatars
+                  ? "收起为前 72 人（更流畅）"
+                  : `展开全部 ${remainingPool.length} 人`
+              }}
+            </button>
+          </div>
+
+          <div
+            v-if="remainingPool.length === 0"
+            class="py-8 text-center text-xs text-slate-400"
+          >
+            候选池已全部揭晓完毕喵~
+          </div>
+
+          <div
+            v-else
+            class="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2.5"
+          >
+            <div
+              v-for="user in visibleCandidates"
+              :key="user.uid"
+              class="rounded-2xl p-2 flex flex-col items-center text-center border transition-all duration-200"
+              :class="[
+                leavingUids.has(user.uid)
+                  ? 'animate-elim-out bg-rose-50 dark:bg-rose-500/20 border-rose-400'
+                  : spotlightUids.has(user.uid)
+                    ? 'scale-105 bg-[#fdebf1] dark:bg-[#fb7299]/22 border-[#fb7299] shadow-md spotlight-active'
+                    : 'bg-[#f6f9fe] dark:bg-[#1a2439]/80 border-[#e3ecf9] dark:border-[#293855]/80',
+              ]"
+            >
+              <UserAvatar
+                :src="user.avatar"
+                :name="user.uname"
+                :uid="user.uid"
+                size-class="w-10 h-10 text-xs"
+              />
+              <span
+                class="mt-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 truncate w-full"
+                :title="`${user.uname} (UID: ${user.uid})`"
+              >
+                {{ user.uname }}
+              </span>
+              <span
+                v-if="user.level !== null"
+                class="text-[9px] font-mono text-slate-400"
+              >
+                LV.{{ user.level }}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 右侧 4 栏：中奖荣耀台 + 淘汰历史 -->
+      <div class="lg:col-span-4 space-y-5">
+        <div class="bento-card p-5 space-y-3.5">
+          <div class="flex items-center justify-between">
+            <div class="flex items-center gap-2">
+              <Trophy class="w-4 h-4 text-[#fb7299]" />
+              <h3 class="text-sm font-bold text-slate-800 dark:text-slate-100">
+                中奖荣耀台（{{ winners.length }} / {{ targetWinnerCount }}）
+              </h3>
+            </div>
+            <button
+              v-if="winners.length > 0"
+              type="button"
+              @click="handleCopyWinners"
+              class="text-[11px] text-[#fb7299] hover:underline inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Check v-if="copiedNotice" class="w-3 h-3" />
+              <Copy v-else class="w-3 h-3" />
+              <span>{{ copiedNotice ? "已复制" : "复制" }}</span>
+            </button>
+          </div>
+
+          <div
+            v-if="winners.length === 0"
+            class="bento-tile py-10 px-4 text-center text-xs text-slate-400 space-y-1.5"
+          >
+            <Crown class="w-7 h-7 mx-auto opacity-35" />
+            <p>虚位以待，点击左侧按钮揭晓幸运儿~</p>
+          </div>
+
+          <div v-else class="space-y-2.5 max-h-[520px] overflow-y-auto pr-1">
+            <div
+              v-for="w in winners"
+              :key="w.user.uid"
+              class="animate-winner-reveal rounded-2xl p-3 bg-gradient-to-r from-[#fff4f8] to-[#f3f7ff] dark:from-[#261a30] dark:to-[#18233a] border border-[#f8cbd9] dark:border-[#fb7299]/35 flex items-center gap-3"
+            >
+              <div
+                class="w-6 h-6 rounded-full bg-gradient-to-br from-[#fb7299] to-[#7c7cf6] text-white text-[11px] font-extrabold flex items-center justify-center shrink-0"
+              >
+                {{ w.rank }}
+              </div>
+              <UserAvatar
+                :src="w.user.avatar"
+                :name="w.user.uname"
+                :uid="w.user.uid"
+                size-class="w-10 h-10 text-xs"
+              />
+              <div class="min-w-0 flex-1">
+                <div class="flex items-center gap-1.5">
+                  <span
+                    class="text-xs font-bold text-slate-800 dark:text-slate-100 truncate"
+                  >
+                    {{ w.user.uname }}
+                  </span>
+                  <a
+                    :href="`https://space.bilibili.com/${w.user.uid}`"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="text-slate-400 hover:text-[#fb7299] shrink-0"
+                    title="打开 B 站主页"
+                  >
+                    <ExternalLink class="w-3 h-3" />
+                  </a>
+                </div>
+                <div class="text-[10px] font-mono text-slate-400">
+                  UID {{ w.user.uid }}
+                  <span
+                    v-if="w.user.level !== null"
+                    class="ml-1 text-[#4f8ff7]"
+                  >
+                    · LV.{{ w.user.level }}
+                  </span>
+                  <span
+                    v-if="w.user.guardLevel > 0"
+                    class="ml-1 text-amber-500 font-sans font-semibold"
+                  >
+                    · 大航海
+                  </span>
+                </div>
+                <p
+                  v-if="w.user.commentText"
+                  class="text-[10px] text-slate-500 dark:text-slate-400 truncate mt-0.5"
+                >
+                  「{{ w.user.commentText }}」
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 本场筛人记录折叠卡片 -->
+        <div
+          v-if="eliminationRounds.length > 0"
+          class="bento-card p-5 space-y-3"
+        >
+          <button
+            type="button"
+            @click="showHistory = !showHistory"
+            class="w-full flex items-center justify-between text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+          >
+            <span class="inline-flex items-center gap-2">
+              <History class="w-4 h-4 text-[#7c7cf6]" />
+              <span
+                >筛人记录（共 {{ eliminationRounds.length }} 轮 /
+                {{ totalEliminatedCount }} 人）</span
+              >
+            </span>
+            <span class="text-[#4f8ff7] font-medium">
+              {{ showHistory ? "收起" : "展开" }}
+            </span>
+          </button>
+
+          <div
+            v-if="showHistory"
+            class="space-y-2 max-h-64 overflow-y-auto pr-1 text-[11px]"
+          >
+            <div
+              v-for="r in eliminationRounds"
+              :key="r.round"
+              class="bento-tile p-2.5 space-y-1"
+            >
+              <div
+                class="flex justify-between font-semibold text-slate-600 dark:text-slate-300"
+              >
+                <span
+                  >第 {{ r.round }} 轮 · 筛除 {{ r.removed.length }} 人</span
+                >
+                <span class="text-slate-400">剩余 {{ r.remainingAfter }}</span>
+              </div>
+              <p class="text-slate-500 dark:text-slate-400 leading-relaxed">
+                {{ r.removed.map((u) => u.uname).join("、") }}
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>

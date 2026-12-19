@@ -1,0 +1,2387 @@
+// ==UserScript==
+// @name         猫猫小破站抽奖助手 · 本机安全签名桥接脚本
+// @namespace    https://biliselection.nanorocky.top/
+// @version      1.2
+// @description  严格绑定 biliselection.nanorocky.top，采用 ECDSA P-256 非对称验签 + 1 秒混淆时间戳 + 一次性 Nonce 防重放保护；全量本机直连 B 站接口（支持动态 / 视频 / 全局抽选与无感浏览器登录态），零后端、Cookie 永不外传
+// @author       NanoRocky
+// @match        https://biliselection.nanorocky.top/*
+// @match        http://localhost:*/*
+// @match        http://127.0.0.1:*/*
+// @connect      api.bilibili.com
+// @connect      api.live.bilibili.com
+// @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
+// @run-at       document-start
+// ==/UserScript==
+
+(function () {
+  "use strict";
+
+  const BRIDGE_VERSION = "1.2";
+  const ALLOWED_PROD_ORIGIN = "https://biliselection.nanorocky.top";
+  const AUTH_SCHEME = "ECDSA-P256-TS1S-V3";
+  const SIGNATURE_TTL_MS = 1000;
+  const SIGNATURE_FUTURE_TOLERANCE_MS = 100;
+  const NONCE_RETENTION_MS = 5000;
+
+  // 插件侧仅内嵌 ECDSA P-256 公钥 (SPKI Base64)，只能验签无法签发
+  const PUBLIC_KEY_SPKI_B64 =
+    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwWcTevHEnkxCfV2kkaMKC20ORpgXdna0AHHIeNUFb7z90zq0ihdrzGr2KkeKyy5FvNgulLzLQwvQIi6RKQmO+w==";
+
+  const MIXIN_KEY_ENC_TAB = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
+    33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40,
+    61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11,
+    36, 20, 34, 44, 52,
+  ];
+  const MAX_PAGES_PER_DIM = 80;
+  const LOCAL_SELF_RELATION_VERIFY_CAP = 2000;
+  const LOCAL_MEDAL_WALL_VERIFY_CAP = 500;
+
+  function isAllowedOrigin(origin) {
+    if (origin === ALLOWED_PROD_ORIGIN) return true;
+    try {
+      const u = new URL(origin);
+      if (
+        u.protocol === "http:" &&
+        (u.hostname === "localhost" || u.hostname === "127.0.0.1")
+      ) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
+  // 启动阶段即严格校验域绑定与防 iframe 嵌入，非授权站点直接静默退出
+  const targetWin = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
+  if (!isAllowedOrigin(window.location.origin) || window.top !== window.self) {
+    return;
+  }
+
+  // ==========================================================================
+  // 一、ECDSA P-256 非对称验签 + 1 秒混淆时间戳解码 + 一次性 Nonce 防重放
+  // ==========================================================================
+  let cachedVerifyKeyPromise = null;
+  const seenNonces = new Map();
+
+  function base64ToBytes(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+
+  function bytesToHex(bytes) {
+    let s = "";
+    for (let i = 0; i < bytes.length; i++) {
+      s += bytes[i].toString(16).padStart(2, "0");
+    }
+    return s;
+  }
+
+  async function sha256Bytes(text) {
+    const data = new TextEncoder().encode(text);
+    const digest = await crypto.subtle.digest("SHA-256", data);
+    return new Uint8Array(digest);
+  }
+
+  function parseBase36BigInt(str) {
+    let acc = 0n;
+    const lower = str.toLowerCase();
+    for (let i = 0; i < lower.length; i++) {
+      const code = lower.charCodeAt(i);
+      let digit = -1;
+      if (code >= 48 && code <= 57) digit = code - 48;
+      else if (code >= 97 && code <= 122) digit = code - 87;
+      if (digit < 0 || digit >= 36) return null;
+      acc = acc * 36n + BigInt(digit);
+    }
+    return acc;
+  }
+
+  async function getVerifyKey() {
+    if (cachedVerifyKeyPromise) return cachedVerifyKeyPromise;
+    cachedVerifyKeyPromise = crypto.subtle.importKey(
+      "spki",
+      base64ToBytes(PUBLIC_KEY_SPKI_B64),
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"],
+    );
+    return cachedVerifyKeyPromise;
+  }
+
+  function pruneExpiredNonces(now) {
+    for (const [k, exp] of seenNonces.entries()) {
+      if (exp <= now) seenNonces.delete(k);
+    }
+  }
+
+  /** 解码并校验 1 秒有效期的混淆时间戳 */
+  async function decodeAndVerifyObfuscatedTimestamp(
+    tsObf,
+    salt,
+    nonce,
+    origin,
+  ) {
+    if (typeof tsObf !== "string" || !/^[0-9a-z]{8,14}\.[0-9a-f]{2}$/.test(tsObf)) {
+      throw new Error("安全校验失败：时间戳格式非法");
+    }
+    const [obfPart, chkPart] = tsObf.split(".");
+    const obfVal = parseBase36BigInt(obfPart);
+    if (obfVal === null) {
+      throw new Error("安全校验失败：时间戳解码失败");
+    }
+
+    const maskDigest = await sha256Bytes(
+      `meow-ts-v3|${salt}|${nonce}|${origin}`,
+    );
+    let mask48 = 0n;
+    for (let i = 0; i < 6; i++) {
+      mask48 = (mask48 << 8n) | BigInt(maskDigest[i]);
+    }
+    const tsBig = (obfVal ^ mask48) & 0xffffffffffffn;
+    const expectedChk = Number(((tsBig >> 8n) ^ (mask48 & 0xffn)) & 0xffn)
+      .toString(16)
+      .padStart(2, "0");
+
+    if (expectedChk !== chkPart) {
+      throw new Error("安全校验失败：时间戳混淆校验不匹配");
+    }
+
+    const tsMs = Number(tsBig);
+    const now = Date.now();
+    const delta = now - tsMs;
+    if (delta < -SIGNATURE_FUTURE_TOLERANCE_MS || delta > SIGNATURE_TTL_MS) {
+      throw new Error(
+        `安全校验失败：调用签名已超过 1 秒有效期（偏差 ${delta}ms），已拒绝执行`,
+      );
+    }
+    return tsMs;
+  }
+
+  /** 严格校验每一次前端签发的 RPC 调用信封 */
+  async function verifySignedEnvelope(envelope) {
+    if (window.top !== window.self) {
+      throw new Error("安全校验失败：禁止在 iframe 中调用桥接插件");
+    }
+    const currentOrigin = window.location.origin;
+    if (!isAllowedOrigin(currentOrigin)) {
+      throw new Error(`安全校验失败：未授权来源 ${currentOrigin}`);
+    }
+    if (!envelope || typeof envelope !== "object") {
+      throw new Error("安全校验失败：缺少签名调用信封");
+    }
+    if (envelope.v !== 3 || envelope.scheme !== AUTH_SCHEME) {
+      throw new Error("安全校验失败：签名协议版本不匹配");
+    }
+    if (envelope.origin !== currentOrigin) {
+      throw new Error("安全校验失败：签名绑定域与当前页面域不一致");
+    }
+    if (
+      typeof envelope.method !== "string" ||
+      typeof envelope.salt !== "string" ||
+      !/^[0-9a-f]{16}$/.test(envelope.salt) ||
+      typeof envelope.nonce !== "string" ||
+      !/^[0-9a-f]{32}$/.test(envelope.nonce) ||
+      typeof envelope.payloadJson !== "string" ||
+      typeof envelope.payloadHash !== "string" ||
+      typeof envelope.sig !== "string"
+    ) {
+      throw new Error("安全校验失败：签名参数格式非法");
+    }
+
+    const now = Date.now();
+    pruneExpiredNonces(now);
+    if (seenNonces.has(envelope.nonce)) {
+      throw new Error("安全校验失败：检测到重复签名重放攻击，已拦截");
+    }
+
+    // 1. 校验 1 秒混淆时间戳
+    await decodeAndVerifyObfuscatedTimestamp(
+      envelope.tsObf,
+      envelope.salt,
+      envelope.nonce,
+      envelope.origin,
+    );
+
+    // 2. 校验载荷完整摘要
+    const computedHash = bytesToHex(await sha256Bytes(envelope.payloadJson));
+    if (computedHash !== envelope.payloadHash) {
+      throw new Error("安全校验失败：调用参数摘要被篡改");
+    }
+
+    // 3. ECDSA P-256 非对称验签
+    const canonical = [
+      "MEOW_BILI_V3",
+      envelope.method,
+      envelope.origin,
+      envelope.tsObf,
+      envelope.salt,
+      envelope.nonce,
+      envelope.payloadHash,
+    ].join("|");
+
+    const verifyKey = await getVerifyKey();
+    const sigBytes = base64ToBytes(envelope.sig);
+    const valid = await crypto.subtle.verify(
+      { name: "ECDSA", hash: "SHA-256" },
+      verifyKey,
+      sigBytes,
+      new TextEncoder().encode(canonical),
+    );
+    if (!valid) {
+      throw new Error("安全校验失败：非对称数字签名无效，已拦截未授权调用");
+    }
+
+    // 4. 记录一次性 Nonce 防止 1 秒窗口内重放
+    seenNonces.set(envelope.nonce, now + NONCE_RETENTION_MS);
+
+    try {
+      return JSON.parse(envelope.payloadJson);
+    } catch {
+      throw new Error("调用载荷 JSON 解析失败");
+    }
+  }
+
+  // ==========================================================================
+  // 二、纯 JS MD5 & B 站 WBI 签名与底层安全网络请求
+  // ==========================================================================
+  function md5Hex(input) {
+    const utf8 = unescape(encodeURIComponent(input));
+    const words = [];
+    for (let i = 0; i < utf8.length; i++) {
+      words[i >> 2] =
+        (words[i >> 2] || 0) | (utf8.charCodeAt(i) << ((i % 4) * 8));
+    }
+    const bitLen = utf8.length * 8;
+    words[bitLen >> 5] = (words[bitLen >> 5] || 0) | (0x80 << (bitLen % 32));
+    words[(((bitLen + 64) >>> 9) << 4) + 14] = bitLen;
+
+    const add = (x, y) => {
+      const lsw = (x & 0xffff) + (y & 0xffff);
+      const msw = (x >> 16) + (y >> 16) + (lsw >> 16);
+      return (msw << 16) | (lsw & 0xffff);
+    };
+    const rol = (num, cnt) => (num << cnt) | (num >>> (32 - cnt));
+    const cmn = (q, a, b, x, s, t) => add(rol(add(add(a, q), add(x, t)), s), b);
+    const ff = (a, b, c, d, x, s, t) => cmn((b & c) | (~b & d), a, b, x, s, t);
+    const gg = (a, b, c, d, x, s, t) => cmn((b & d) | (c & ~d), a, b, x, s, t);
+    const hh = (a, b, c, d, x, s, t) => cmn(b ^ c ^ d, a, b, x, s, t);
+    const ii = (a, b, c, d, x, s, t) => cmn(c ^ (b | ~d), a, b, x, s, t);
+
+    let a = 1732584193;
+    let b = -271733879;
+    let c = -1732584194;
+    let d = 271733878;
+
+    for (let i = 0; i < words.length; i += 16) {
+      const oa = a;
+      const ob = b;
+      const oc = c;
+      const od = d;
+      const w = (idx) => words[i + idx] || 0;
+
+      a = ff(a, b, c, d, w(0), 7, -680876936);
+      d = ff(d, a, b, c, w(1), 12, -389564586);
+      c = ff(c, d, a, b, w(2), 17, 606105819);
+      b = ff(b, c, d, a, w(3), 22, -1044525330);
+      a = ff(a, b, c, d, w(4), 7, -176418897);
+      d = ff(d, a, b, c, w(5), 12, 1200080426);
+      c = ff(c, d, a, b, w(6), 17, -1473231341);
+      b = ff(b, c, d, a, w(7), 22, -45705983);
+      a = ff(a, b, c, d, w(8), 7, 1770035416);
+      d = ff(d, a, b, c, w(9), 12, -1958414417);
+      c = ff(c, d, a, b, w(10), 17, -42063);
+      b = ff(b, c, d, a, w(11), 22, -1990404162);
+      a = ff(a, b, c, d, w(12), 7, 1804603682);
+      d = ff(d, a, b, c, w(13), 12, -40341101);
+      c = ff(c, d, a, b, w(14), 17, -1502002290);
+      b = ff(b, c, d, a, w(15), 22, 1236535329);
+
+      a = gg(a, b, c, d, w(1), 5, -165796510);
+      d = gg(d, a, b, c, w(6), 9, -1069501632);
+      c = gg(c, d, a, b, w(11), 14, 643717713);
+      b = gg(b, c, d, a, w(0), 20, -373897302);
+      a = gg(a, b, c, d, w(5), 5, -701558691);
+      d = gg(d, a, b, c, w(10), 9, 38016083);
+      c = gg(c, d, a, b, w(15), 14, -660478335);
+      b = gg(b, c, d, a, w(4), 20, -405537848);
+      a = gg(a, b, c, d, w(9), 5, 568446438);
+      d = gg(d, a, b, c, w(14), 9, -1019803690);
+      c = gg(c, d, a, b, w(3), 14, -187363961);
+      b = gg(b, c, d, a, w(8), 20, 1163531501);
+      a = gg(a, b, c, d, w(13), 5, -1444681467);
+      d = gg(d, a, b, c, w(2), 9, -51403784);
+      c = gg(c, d, a, b, w(7), 14, 1735328473);
+      b = gg(b, c, d, a, w(12), 20, -1926607734);
+
+      a = hh(a, b, c, d, w(5), 4, -378558);
+      d = hh(d, a, b, c, w(8), 11, -2022574463);
+      c = hh(c, d, a, b, w(11), 16, 1839030562);
+      b = hh(b, c, d, a, w(14), 23, -35309556);
+      a = hh(a, b, c, d, w(1), 4, -1530992060);
+      d = hh(d, a, b, c, w(4), 11, 1272893353);
+      c = hh(c, d, a, b, w(7), 16, -155497632);
+      b = hh(b, c, d, a, w(10), 23, -1094730640);
+      a = hh(a, b, c, d, w(13), 4, 681279174);
+      d = hh(d, a, b, c, w(0), 11, -358537222);
+      c = hh(c, d, a, b, w(3), 16, -722521979);
+      b = hh(b, c, d, a, w(6), 23, 76029189);
+      a = hh(a, b, c, d, w(9), 4, -640364487);
+      d = hh(d, a, b, c, w(12), 11, -421815835);
+      c = hh(c, d, a, b, w(15), 16, 530742520);
+      b = hh(b, c, d, a, w(2), 23, -995338651);
+
+      a = ii(a, b, c, d, w(0), 6, -198630844);
+      d = ii(d, a, b, c, w(7), 10, 1126891415);
+      c = ii(c, d, a, b, w(14), 15, -1416354905);
+      b = ii(b, c, d, a, w(5), 21, -57434055);
+      a = ii(a, b, c, d, w(12), 6, 1700485571);
+      d = ii(d, a, b, c, w(3), 10, -1894986606);
+      c = ii(c, d, a, b, w(10), 15, -1051523);
+      b = ii(b, c, d, a, w(1), 21, -2054922799);
+      a = ii(a, b, c, d, w(8), 6, 1873313359);
+      d = ii(d, a, b, c, w(15), 10, -30611744);
+      c = ii(c, d, a, b, w(6), 15, -1560198380);
+      b = ii(b, c, d, a, w(13), 21, 1309151649);
+      a = ii(a, b, c, d, w(4), 6, -145523070);
+      d = ii(d, a, b, c, w(11), 10, -1120210379);
+      c = ii(c, d, a, b, w(2), 15, 718787259);
+      b = ii(b, c, d, a, w(9), 21, -343485551);
+
+      a = add(a, oa);
+      b = add(b, ob);
+      c = add(c, oc);
+      d = add(d, od);
+    }
+
+    const hexTab = "0123456789abcdef";
+    const toHex = (n) => {
+      let s = "";
+      for (let i = 0; i < 4; i++) {
+        s += hexTab[(n >> (i * 8 + 4)) & 0x0f] + hexTab[(n >> (i * 8)) & 0x0f];
+      }
+      return s;
+    };
+    return toHex(a) + toHex(b) + toHex(c) + toHex(d);
+  }
+
+  let cachedWbi = null;
+  let cachedBuvid3 = "";
+
+  function normalizeAvatarUrl(raw) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return "";
+    if (trimmed.startsWith("//")) return `https:${trimmed}`;
+    if (trimmed.startsWith("http://")) {
+      return `https://${trimmed.slice("http://".length)}`;
+    }
+    return trimmed;
+  }
+
+  function sanitizeCookieInput(raw) {
+    return String(raw || "")
+      .replace(/^cookie:\s*/i, "")
+      .replace(/[\r\n]+/g, " ")
+      .trim();
+  }
+
+  function normalizeAuth(auth) {
+    if (!auth || typeof auth !== "object") {
+      return { mode: "guest", manualCookie: "" };
+    }
+    if (auth.mode === "browser") {
+      return { mode: "browser", manualCookie: "" };
+    }
+    if (auth.mode === "manual") {
+      const cleaned = sanitizeCookieInput(auth.manualCookie);
+      if (cleaned) return { mode: "manual", manualCookie: cleaned };
+    }
+    return { mode: "guest", manualCookie: "" };
+  }
+
+  function sleepWithJitter(baseMs) {
+    const jitter = Math.floor(Math.random() * 140);
+    return new Promise((resolve) => setTimeout(resolve, baseMs + jitter));
+  }
+
+  async function gmGetJson(url, options = {}) {
+    const auth = normalizeAuth(options.auth);
+    const referer = options.referer || "https://www.bilibili.com/";
+    const origin = options.origin || "https://www.bilibili.com";
+    const useGuestBuvid = options.useGuestBuvid !== false;
+
+    let anonymous = true;
+    let cookieAttr;
+
+    if (auth.mode === "browser") {
+      anonymous = false;
+    } else if (auth.mode === "manual") {
+      anonymous = true;
+      if (useGuestBuvid && !/\bbuvid3=/i.test(auth.manualCookie)) {
+        const b3 = await ensureGuestBuvid3();
+        cookieAttr = b3
+          ? `${auth.manualCookie}; buvid3=${b3}`
+          : auth.manualCookie;
+      } else {
+        cookieAttr = auth.manualCookie;
+      }
+    } else {
+      anonymous = true;
+      if (useGuestBuvid) {
+        const b3 = await ensureGuestBuvid3();
+        if (b3) cookieAttr = `buvid3=${b3}`;
+      }
+    }
+
+    return new Promise((resolve, reject) => {
+      const reqDetails = {
+        method: "GET",
+        url,
+        anonymous,
+        timeout: 18000,
+        headers: {
+          Referer: referer,
+          Origin: origin,
+          Accept: "application/json, text/plain, */*",
+        },
+        onload: (res) => {
+          if (res.status < 200 || res.status >= 300) {
+            reject(new Error(`B 站接口返回 HTTP ${res.status}`));
+            return;
+          }
+          try {
+            resolve(JSON.parse(res.responseText));
+          } catch {
+            reject(new Error(`解析 B 站 JSON 失败 (HTTP ${res.status})`));
+          }
+        },
+        onerror: () => reject(new Error("请求 B 站接口网络异常")),
+        ontimeout: () => reject(new Error("请求 B 站接口超时")),
+      };
+      if (cookieAttr) reqDetails.cookie = cookieAttr;
+      GM_xmlhttpRequest(reqDetails);
+    });
+  }
+
+  async function ensureGuestBuvid3() {
+    if (cachedBuvid3) return cachedBuvid3;
+    try {
+      const res = await gmGetJson(
+        "https://api.bilibili.com/x/frontend/finger/spi",
+        { auth: { mode: "guest" }, useGuestBuvid: false },
+      );
+      const b3 = res?.data?.b_3;
+      if (typeof b3 === "string" && b3) {
+        cachedBuvid3 = b3;
+        return cachedBuvid3;
+      }
+    } catch {
+      // 忽略异常
+    }
+    return "";
+  }
+
+  async function ensureWbiMixinKey(auth, forceRefresh = false) {
+    const now = Date.now();
+    if (!forceRefresh && cachedWbi && now - cachedWbi.fetchedAt < 30 * 60_000) {
+      return cachedWbi.mixinKey;
+    }
+    const nav = await gmGetJson(
+      "https://api.bilibili.com/x/web-interface/nav",
+      { auth },
+    );
+    const imgUrl = nav?.data?.wbi_img?.img_url || "";
+    const subUrl = nav?.data?.wbi_img?.sub_url || "";
+    const cut = (u) => {
+      const f = u.slice(u.lastIndexOf("/") + 1);
+      const d = f.indexOf(".");
+      return d > 0 ? f.slice(0, d) : f;
+    };
+    const orig = cut(imgUrl) + cut(subUrl);
+    let mixed = "";
+    for (const idx of MIXIN_KEY_ENC_TAB) {
+      if (idx < orig.length) mixed += orig[idx];
+    }
+    const mixinKey = mixed.slice(0, 32);
+    if (!mixinKey) {
+      throw new Error("未能从 B 站提取 WBI 签名密钥，请稍后重试");
+    }
+    cachedWbi = { mixinKey, fetchedAt: now };
+    return mixinKey;
+  }
+
+  function signWbi(params, mixinKey) {
+    const entries = Object.entries(params)
+      .filter(([, v]) => v !== undefined && v !== null)
+      .map(([k, v]) => [k, String(v).replace(/[!'()*]/g, "")]);
+    entries.push(["wts", String(Math.floor(Date.now() / 1000))]);
+    entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    const query = entries
+      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+      .join("&");
+    const wRid = md5Hex(`${query}${mixinKey}`);
+    return `${query}&w_rid=${wRid}`;
+  }
+
+  async function gmGetWbiJson(baseUrl, wbiParams, options = {}) {
+    const auth = normalizeAuth(options.auth);
+    const attempt = async (forceRefreshWbi) => {
+      const mixinKey = await ensureWbiMixinKey(auth, forceRefreshWbi);
+      const q = signWbi(wbiParams, mixinKey);
+      const sep = baseUrl.includes("?") ? "&" : "?";
+      return await gmGetJson(`${baseUrl}${sep}${q}`, options);
+    };
+    let json = await attempt(false);
+    if (json?.code === -352) {
+      await sleepWithJitter(420);
+      json = await attempt(true);
+    }
+    return json;
+  }
+
+  // ==========================================================================
+  // 三、通用维度采集函数（动态 / 视频 / 全局共用）
+  // ==========================================================================
+  async function checkAuthStatus(auth) {
+    const normalized = normalizeAuth(auth);
+    if (normalized.mode === "guest") {
+      return { isLogin: false, uid: "", uname: "", face: "", level: 0 };
+    }
+    const nav = await gmGetJson(
+      "https://api.bilibili.com/x/web-interface/nav",
+      { auth: normalized },
+    );
+    const data = nav?.data || {};
+    const isLogin = Boolean(nav?.code === 0 && data.isLogin);
+    return {
+      isLogin,
+      uid: isLogin ? String(data.mid || "") : "",
+      uname: isLogin ? String(data.uname || "") : "",
+      face: isLogin ? normalizeAvatarUrl(data.face) : "",
+      level: isLogin ? Number(data?.level_info?.current_level || 0) : 0,
+    };
+  }
+
+  async function fetchLiveRoomIdLocal(upMid) {
+    try {
+      const res = await gmGetJson(
+        `https://api.live.bilibili.com/room/v1/Room/getRoomInfoOld?mid=${encodeURIComponent(upMid)}`,
+        {
+          auth: { mode: "guest" },
+          referer: `https://space.bilibili.com/${upMid}/`,
+          origin: "https://live.bilibili.com",
+          useGuestBuvid: false,
+        },
+      );
+      if (res?.code !== 0) return null;
+      const roomId = Number(res?.data?.roomid || 0);
+      return Number.isFinite(roomId) && roomId > 0 ? roomId : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function makeAbortGuard(isAborted) {
+    return () => {
+      if (typeof isAborted === "function" && isAborted()) {
+        const err = new Error("已取消本次拉取操作");
+        err.name = "AbortError";
+        throw err;
+      }
+    };
+  }
+
+  function extractMedalLighted(obj, guardLevel) {
+    if (Number(guardLevel || 0) > 0) return true;
+    const raw = obj?.is_lighted ?? obj?.is_light ?? obj?.medal_status;
+    if (raw === undefined || raw === null) return undefined;
+    return raw === true || Number(raw) === 1;
+  }
+
+  /** 通用评论拉取（动态与视频通用，按 oid + type 区分） */
+  async function fetchCommentsShared({
+    oid,
+    type,
+    upMid,
+    referer,
+    totalHint,
+    auth,
+    onProgress,
+    assertNotAborted,
+  }) {
+    const userMap = new Map();
+    let nextOffset = "";
+    let page = 0;
+    let truncated = false;
+    let warning;
+    let totalReported = totalHint || 0;
+
+    while (page < MAX_PAGES_PER_DIM) {
+      assertNotAborted();
+      page += 1;
+      const env = await gmGetWbiJson(
+        "https://api.bilibili.com/x/v2/reply/wbi/main",
+        {
+          oid,
+          type,
+          mode: 2,
+          plat: 1,
+          web_location: 1315875,
+          pagination_str: JSON.stringify({ offset: nextOffset }),
+        },
+        { auth, referer },
+      );
+      if (env?.code !== 0) {
+        warning = `评论拉取在第 ${page} 页中断 (code=${env?.code ?? "?"}): ${env?.message || env?.msg || "接口限制"}`;
+        truncated = true;
+        break;
+      }
+      const data = env.data || {};
+      const cursor = data.cursor || {};
+      if (Number(cursor.all_count || 0) > 0) {
+        totalReported = Number(cursor.all_count);
+      }
+      const replies = Array.isArray(data.replies) ? data.replies : [];
+      for (const reply of replies) {
+        const member = reply?.member || {};
+        const uid = String(member.mid || "");
+        if (!uid || userMap.has(uid)) continue;
+        const levelVal = Number(member?.level_info?.current_level ?? -1);
+        const fansDetail = member?.fans_detail || {};
+        const isTargetMedal = String(fansDetail.uid || "") === upMid;
+        const ctime = Number(reply?.ctime || 0);
+        userMap.set(uid, {
+          uid,
+          uname: String(member.uname || `UID_${uid}`),
+          avatar: normalizeAvatarUrl(member.avatar),
+          ...(levelVal >= 0 ? { level: levelVal } : {}),
+          ...(isTargetMedal
+            ? {
+              medalLevel: Number(fansDetail.level || 0),
+              medalName: String(fansDetail.medal_name || ""),
+              guardLevel: Number(fansDetail.guard_level || 0),
+              medalLighted: extractMedalLighted(
+                fansDetail,
+                fansDetail.guard_level,
+              ),
+            }
+            : {}),
+          commentText: String(reply?.content?.message || "")
+            .trim()
+            .slice(0, 120),
+          ...(ctime > 0 ? { actionTime: ctime } : {}),
+        });
+      }
+      onProgress?.({
+        stage: "comments",
+        message: `正在拉取评论用户（第 ${page} 页，已去重 ${userMap.size} 人）`,
+        current: userMap.size,
+        total: totalReported || undefined,
+      });
+      const candidateOffset = String(
+        cursor?.pagination_reply?.next_offset || "",
+      );
+      if (cursor.is_end || !candidateOffset || replies.length === 0) break;
+      nextOffset = candidateOffset;
+      if (page >= MAX_PAGES_PER_DIM) {
+        truncated = true;
+        warning = `评论页数达到单次上限 (${MAX_PAGES_PER_DIM} 页)，已保留 ${userMap.size} 名去重用户`;
+        break;
+      }
+      await sleepWithJitter(270);
+    }
+
+    return {
+      users: Array.from(userMap.values()),
+      fetchedAt: Date.now(),
+      truncated,
+      totalReported,
+      ...(warning ? { warning } : {}),
+    };
+  }
+
+  /** 通用动态互动拉取（点赞 + 转发双向分流，含 detail/forward 兜底） */
+  async function fetchDynamicReactionsShared({
+    dynamicId,
+    needLikes,
+    needReposts,
+    forwardHint,
+    likeHint,
+    auth,
+    onProgress,
+    assertNotAborted,
+  }) {
+    const likesMap = new Map();
+    const repostsMap = new Map();
+    let offset = "";
+    let page = 0;
+    let truncated = false;
+    let warning;
+
+    while (page < MAX_PAGES_PER_DIM) {
+      assertNotAborted();
+      page += 1;
+      const query = new URLSearchParams({ id: dynamicId });
+      if (offset) query.set("offset", offset);
+      const env = await gmGetJson(
+        `https://api.bilibili.com/x/polymer/web-dynamic/v1/detail/reaction?${query.toString()}`,
+        { auth, referer: `https://www.bilibili.com/opus/${dynamicId}` },
+      );
+      if (env?.code !== 0) {
+        warning = `点赞/转发列表在第 ${page} 页中断 (code=${env?.code ?? "?"}): ${env?.message || env?.msg || "接口限制"}`;
+        truncated = true;
+        break;
+      }
+      const data = env.data || {};
+      const items = Array.isArray(data.items) ? data.items : [];
+      for (const it of items) {
+        const uid = String(it?.mid || "");
+        if (!uid) continue;
+        const action = String(it?.action || "").toUpperCase();
+        const desc = String(it?.desc || "");
+        const user = {
+          uid,
+          uname: String(it?.name || `UID_${uid}`),
+          avatar: normalizeAvatarUrl(it?.face),
+        };
+        const isForward =
+          action.includes("FORWARD") ||
+          action.includes("REPOST") ||
+          desc.includes("转发");
+        const isLike = action.includes("LIKE") || desc.includes("赞");
+        if (needReposts && isForward && !repostsMap.has(uid)) {
+          repostsMap.set(uid, user);
+        }
+        if (needLikes && isLike && !likesMap.has(uid)) {
+          likesMap.set(uid, user);
+        }
+      }
+      onProgress?.({
+        stage: needReposts ? "reposts" : "likes",
+        message: `正在拉取互动列表（第 ${page} 页，转发 ${repostsMap.size} 人 / 点赞 ${likesMap.size} 人）`,
+        current: repostsMap.size + likesMap.size,
+        total: (forwardHint || 0) + (likeHint || 0) || undefined,
+      });
+      const nextOffset = String(data.offset || "");
+      if (!data.has_more || !nextOffset || items.length === 0) break;
+      offset = nextOffset;
+      if (page >= MAX_PAGES_PER_DIM) {
+        truncated = true;
+        warning = `互动列表达到单次翻页上限 (${MAX_PAGES_PER_DIM} 页)`;
+        break;
+      }
+      await sleepWithJitter(270);
+    }
+
+    if (needReposts && repostsMap.size === 0 && (forwardHint || 0) > 0) {
+      let fOffset = "";
+      let fPage = 0;
+      while (fPage < MAX_PAGES_PER_DIM) {
+        assertNotAborted();
+        fPage += 1;
+        const query = new URLSearchParams({ id: dynamicId });
+        if (fOffset) query.set("offset", fOffset);
+        try {
+          const env = await gmGetJson(
+            `https://api.bilibili.com/x/polymer/web-dynamic/v1/detail/forward?${query.toString()}`,
+            { auth, referer: `https://www.bilibili.com/opus/${dynamicId}` },
+          );
+          if (env?.code !== 0) break;
+          const data = env.data || {};
+          const items = Array.isArray(data.items) ? data.items : [];
+          for (const it of items) {
+            const u = it?.user || {};
+            const uid = String(u.mid || it?.mid || "");
+            if (!uid || repostsMap.has(uid)) continue;
+            repostsMap.set(uid, {
+              uid,
+              uname: String(u.name || it?.name || `UID_${uid}`),
+              avatar: normalizeAvatarUrl(u.face || it?.face),
+            });
+          }
+          onProgress?.({
+            stage: "reposts",
+            message: `正在补充拉取转发列表（第 ${fPage} 页，已获取 ${repostsMap.size} 人）`,
+            current: repostsMap.size,
+            total: forwardHint || undefined,
+          });
+          const nextOffset = String(data.offset || "");
+          if (!data.has_more || !nextOffset || items.length === 0) break;
+          fOffset = nextOffset;
+          await sleepWithJitter(270);
+        } catch {
+          break;
+        }
+      }
+    }
+
+    return { likesMap, repostsMap, truncated, warning };
+  }
+
+  /** 通用大航海舰长榜拉取 */
+  async function fetchGuardsShared({
+    upMid,
+    roomId,
+    auth,
+    onProgress,
+    assertNotAborted,
+  }) {
+    if (!roomId) {
+      return {
+        users: [],
+        fetchedAt: Date.now(),
+        truncated: false,
+        warning: "未检测到该 UP 主关联的直播间，大航海舰长列表为空",
+      };
+    }
+    const userMap = new Map();
+    let page = 1;
+    let totalPage = 1;
+    let totalReported = 0;
+    let truncated = false;
+    let warning;
+
+    while (page <= totalPage && page <= 35) {
+      assertNotAborted();
+      const query = new URLSearchParams({
+        roomid: String(roomId),
+        ruid: upMid,
+        page: String(page),
+        page_size: "29",
+      });
+      const env = await gmGetJson(
+        `https://api.live.bilibili.com/xlive/app-room/v2/guardTab/topListNew?${query.toString()}`,
+        {
+          auth,
+          referer: `https://live.bilibili.com/${roomId}`,
+          origin: "https://live.bilibili.com",
+        },
+      );
+      if (env?.code !== 0) {
+        warning = `拉取大航海列表中断 (code=${env?.code ?? "?"}): ${env?.message || env?.msg || "未知错误"}`;
+        truncated = true;
+        break;
+      }
+      const data = env.data || {};
+      const info = data.info || {};
+      totalReported = Number(info.num || totalReported);
+      totalPage = Math.max(1, Number(info.page || totalPage));
+      const combined =
+        page === 1
+          ? [
+            ...(Array.isArray(data.top3) ? data.top3 : []),
+            ...(Array.isArray(data.list) ? data.list : []),
+          ]
+          : Array.isArray(data.list)
+            ? data.list
+            : [];
+      for (const it of combined) {
+        const uinfo = it?.uinfo || {};
+        const base = uinfo.base || {};
+        const guardObj = uinfo.guard || {};
+        const medalObj = uinfo.medal || {};
+        const uid = String(it?.uid || uinfo.uid || "");
+        if (!uid || userMap.has(uid)) continue;
+        const guardLevel =
+          Number(it?.guard_level || 0) || Number(guardObj.level || 3);
+        userMap.set(uid, {
+          uid,
+          uname: String(it?.username || base.name || `UID_${uid}`),
+          avatar: normalizeAvatarUrl(it?.face || base.face),
+          guardLevel,
+          medalLevel: Number(medalObj.level || 0) || undefined,
+          medalName: String(medalObj.name || "") || undefined,
+          medalLighted: true,
+        });
+      }
+      onProgress?.({
+        stage: "guards",
+        message: `正在拉取大航海舰长榜（第 ${page}/${totalPage} 页，已获取 ${userMap.size} 人）`,
+        current: userMap.size,
+        total: totalReported || undefined,
+      });
+      if (combined.length === 0) break;
+      page += 1;
+      if (page <= totalPage) await sleepWithJitter(230);
+    }
+
+    return {
+      users: Array.from(userMap.values()),
+      fetchedAt: Date.now(),
+      truncated,
+      totalReported,
+      ...(warning ? { warning } : {}),
+    };
+  }
+
+  /** 通用直播间粉丝团成员榜拉取（灯牌无论点亮或熄灭均计入，跳过已缓存灯牌 UID，并回传正负查询记录） */
+  async function fetchFansClubShared({
+    upMid,
+    roomId,
+    candidateUids,
+    cachedMedalUids,
+    auth,
+    onProgress,
+    assertNotAborted,
+  }) {
+    const userMap = new Map();
+    const checkedMedals = [];
+    const cachedMedalSet = new Set(
+      Array.isArray(cachedMedalUids) ? cachedMedalUids.map((x) => String(x)) : [],
+    );
+    let page = 1;
+    let totalReported = 0;
+    let truncated = false;
+    let warning;
+    const maxClubPages = 40;
+
+    while (page <= maxClubPages) {
+      assertNotAborted();
+      const query = new URLSearchParams({
+        ruid: upMid,
+        page: String(page),
+        page_size: "30",
+      });
+      const env = await gmGetJson(
+        `https://api.live.bilibili.com/xlive/general-interface/v1/rank/getFansMembersRank?${query.toString()}`,
+        {
+          auth,
+          referer: roomId
+            ? `https://live.bilibili.com/${roomId}`
+            : "https://live.bilibili.com/",
+          origin: "https://live.bilibili.com",
+        },
+      );
+      if (env?.code !== 0) {
+        warning = `拉取粉丝团成员中断 (code=${env?.code ?? "?"}): ${env?.message || env?.msg || "未知错误"}`;
+        truncated = true;
+        break;
+      }
+      const data = env.data || {};
+      totalReported = Number(data.num || totalReported);
+      const items = Array.isArray(data.item) ? data.item : [];
+      for (const it of items) {
+        const uid = String(it?.uid || "");
+        if (!uid || userMap.has(uid)) continue;
+        // 无论灯牌是否熄灭均纳入采集，并保留 medalLighted 供前端按选项筛选
+        const guardLv = Number(it?.guard_level || 0);
+        userMap.set(uid, {
+          uid,
+          uname: String(it?.name || `UID_${uid}`),
+          avatar: normalizeAvatarUrl(it?.face),
+          medalLevel: Number(it?.level || 0) || undefined,
+          medalName: String(it?.medal_name || "") || undefined,
+          guardLevel: guardLv,
+          medalLighted: extractMedalLighted(it, guardLv),
+        });
+      }
+      onProgress?.({
+        stage: "fansClub",
+        message: `正在拉取粉丝团成员（第 ${page} 页，已获取 ${userMap.size} 人）`,
+        current: userMap.size,
+        total: totalReported || undefined,
+      });
+      if (
+        items.length < 30 ||
+        (totalReported > 0 && userMap.size >= totalReported)
+      ) {
+        break;
+      }
+      page += 1;
+      await sleepWithJitter(230);
+    }
+
+    // 仅针对未出现在活跃榜且本地未缓存过灯牌结论的候选人补查勋章墙（避免重复请求）
+    const extraCandidates = Array.isArray(candidateUids)
+      ? candidateUids
+        .filter((uid) => uid && !userMap.has(uid) && !cachedMedalSet.has(uid))
+        .slice(0, LOCAL_MEDAL_WALL_VERIFY_CAP)
+      : [];
+
+    if (auth.mode !== "guest" && extraCandidates.length > 0) {
+      let checked = 0;
+      for (const uid of extraCandidates) {
+        assertNotAborted();
+        checked += 1;
+        try {
+          const wallEnv = await gmGetJson(
+            `https://api.live.bilibili.com/xlive/web-ucenter/user/MedalWall?target_id=${encodeURIComponent(uid)}`,
+            {
+              auth,
+              referer: `https://space.bilibili.com/${uid}`,
+              origin: "https://space.bilibili.com",
+            },
+          );
+          if (wallEnv?.code === 0) {
+            const wallData = wallEnv.data || {};
+            const medals = Array.isArray(wallData.list) ? wallData.list : [];
+            const matched = medals.find(
+              (m) => String(m?.medal_info?.target_id || "") === upMid,
+            );
+            if (matched?.medal_info) {
+              const info = matched.medal_info;
+              const guardLv = Number(info.guard_level || 0);
+              const medalLv = Number(info.level || 0);
+              const medalName = String(info.medal_name || "");
+              const medalLighted = Boolean(extractMedalLighted(info, guardLv));
+              userMap.set(uid, {
+                uid,
+                uname: String(wallData.name || `UID_${uid}`),
+                avatar: normalizeAvatarUrl(wallData.icon || ""),
+                medalLevel: medalLv || undefined,
+                medalName: medalName || undefined,
+                guardLevel: guardLv,
+                medalLighted,
+              });
+              checkedMedals.push({
+                uid,
+                hasMedal: true,
+                medalLevel: medalLv,
+                medalName,
+                medalLighted,
+                guardLevel: guardLv,
+              });
+            } else {
+              // 明确缓存「没有该 UP 主的灯牌」，1 小时内绝不重复查 MedalWall
+              checkedMedals.push({
+                uid,
+                hasMedal: false,
+                medalLevel: 0,
+                medalName: "",
+                medalLighted: false,
+                guardLevel: 0,
+              });
+            }
+          }
+        } catch {
+          // 单人勋章墙不可见或异常忽略
+        }
+        if (checked % 4 === 0 || checked === extraCandidates.length) {
+          onProgress?.({
+            stage: "fansClub",
+            message: `正在补查候选人粉丝勋章（含熄灭灯牌 ${checked}/${extraCandidates.length}）`,
+            current: checked,
+            total: extraCandidates.length,
+          });
+        }
+        await sleepWithJitter(180);
+      }
+    }
+
+    if (totalReported > userMap.size) {
+      truncated = true;
+      warning =
+        warning ||
+        `粉丝团总成员 ${totalReported} 人，受 B 站榜单分页深度限制已拉取前 ${userMap.size} 人（互动候选人已自动补查勋章墙，包含已熄灭灯牌）。`;
+    }
+
+    return {
+      dimension: {
+        users: Array.from(userMap.values()),
+        fetchedAt: Date.now(),
+        truncated,
+        totalReported,
+        ...(warning ? { warning } : {}),
+      },
+      checkedMedals,
+    };
+  }
+
+  /** 通用 UP 主粉丝拉取（UP 本人叠加 acc/relation 精准补验，跳过已缓存关注 UID 并回传正负结论） */
+  async function fetchFollowersShared({
+    upMid,
+    isCookieOwnerUp,
+    navUid,
+    candidateUids,
+    cachedRelationUids,
+    auth,
+    onProgress,
+    assertNotAborted,
+  }) {
+    const userMap = new Map();
+    const checkedRelations = [];
+    const cachedRelSet = new Set(
+      Array.isArray(cachedRelationUids)
+        ? cachedRelationUids.map((x) => String(x))
+        : [],
+    );
+    let pn = 1;
+    let totalReported = 0;
+    let truncated = false;
+    let warning;
+    const maxFansPages = isCookieOwnerUp ? 20 : 5;
+
+    while (pn <= maxFansPages) {
+      assertNotAborted();
+      const query = new URLSearchParams({
+        vmid: upMid,
+        pn: String(pn),
+        ps: "50",
+        order: "desc",
+      });
+      const env = await gmGetJson(
+        `https://api.bilibili.com/x/relation/fans?${query.toString()}`,
+        {
+          auth,
+          referer: `https://space.bilibili.com/${upMid}/fans/fans`,
+        },
+      );
+      if (env?.code === 22118) {
+        warning =
+          "该 UP 主已设置粉丝列表隐私不可见（code=22118），无法直接翻页拉取";
+        truncated = true;
+        break;
+      }
+      if (env?.code === 22007) {
+        truncated = true;
+        break;
+      }
+      if (env?.code !== 0) {
+        warning = `拉取粉丝列表中断 (code=${env?.code ?? "?"}): ${env?.message || env?.msg || "权限受限"}`;
+        truncated = true;
+        break;
+      }
+      const data = env.data || {};
+      totalReported = Number(data.total || totalReported);
+      const list = Array.isArray(data.list) ? data.list : [];
+      for (const u of list) {
+        const uid = String(u?.mid || "");
+        if (!uid || userMap.has(uid)) continue;
+        userMap.set(uid, {
+          uid,
+          uname: String(u?.uname || `UID_${uid}`),
+          avatar: normalizeAvatarUrl(u?.face),
+          actionTime: Number(u?.mtime || 0) || undefined,
+        });
+      }
+      onProgress?.({
+        stage: "followers",
+        message: `正在拉取 UP 主粉丝列表（第 ${pn} 页，已获取 ${userMap.size} 人）`,
+        current: userMap.size,
+        total: totalReported || undefined,
+      });
+      if (
+        list.length === 0 ||
+        (totalReported > 0 && userMap.size >= totalReported)
+      ) {
+        break;
+      }
+      pn += 1;
+      await sleepWithJitter(230);
+    }
+
+    if (totalReported > userMap.size) {
+      truncated = true;
+    }
+
+    if (isCookieOwnerUp && truncated && candidateUids.length > 0) {
+      const unchecked = candidateUids
+        .filter((uid) => !userMap.has(uid) && !cachedRelSet.has(uid))
+        .slice(0, LOCAL_SELF_RELATION_VERIFY_CAP);
+      let checked = 0;
+      for (const uid of unchecked) {
+        assertNotAborted();
+        checked += 1;
+        try {
+          const relEnv = await gmGetWbiJson(
+            "https://api.bilibili.com/x/space/wbi/acc/relation",
+            { mid: uid },
+            { auth, referer: `https://space.bilibili.com/${uid}` },
+          );
+          if (relEnv?.code === 0) {
+            const beRel = relEnv?.data?.be_relation || {};
+            const attr = Number(beRel.attribute || 0);
+            const followed = attr === 2 || attr === 6;
+            checkedRelations.push({ uid, followed });
+            if (followed) {
+              userMap.set(uid, {
+                uid,
+                uname: `UID_${uid}`,
+                avatar: "",
+                actionTime: Number(beRel.mtime || 0) || undefined,
+              });
+            }
+          }
+        } catch {
+          // 单人忽略
+        }
+        if (checked % 3 === 0 || checked === unchecked.length) {
+          onProgress?.({
+            stage: "followers",
+            message: `正在以 UP 主本人身份精准核验关注状态 (${checked}/${unchecked.length})`,
+            current: checked,
+            total: unchecked.length,
+          });
+        }
+        await sleepWithJitter(210);
+      }
+      if (
+        candidateUids.filter((u) => !userMap.has(u) && !cachedRelSet.has(u))
+          .length <= LOCAL_SELF_RELATION_VERIFY_CAP
+      ) {
+        truncated = false;
+      }
+    } else if (isCookieOwnerUp && truncated && candidateUids.length === 0) {
+      warning =
+        warning ||
+        `受 B 站粉丝接口分页上限限制，纯全局粉丝抽选最多返回最新 ${userMap.size} 位粉丝（当前总粉丝 ${totalReported} 人）。`;
+    } else if (!isCookieOwnerUp && truncated) {
+      warning =
+        warning ||
+        `当前登录账号（UID ${navUid || "未登录"}）并非该 UP 主（UID ${upMid}），B 站接口仅返回最新 ${userMap.size} 位粉丝。`;
+    }
+
+    return {
+      dimension: {
+        users: Array.from(userMap.values()),
+        fetchedAt: Date.now(),
+        truncated,
+        totalReported,
+        ...(warning ? { warning } : {}),
+      },
+      checkedRelations,
+    };
+  }
+
+  function extractTextSnippet(moduleDynamic) {
+    const descText = String(moduleDynamic?.desc?.text || "").trim();
+    if (descText) return descText.slice(0, 140);
+    const opus = moduleDynamic?.major?.opus || {};
+    const title = String(opus.title || "").trim();
+    const summary = String(opus?.summary?.text || "").trim();
+    const combined = [title, summary].filter(Boolean).join(" · ");
+    if (combined) return combined.slice(0, 140);
+    const archiveTitle = String(
+      moduleDynamic?.major?.archive?.title || "",
+    ).trim();
+    return archiveTitle.slice(0, 140);
+  }
+
+  /** 模式 1：动态抽选全量本机采集 */
+  async function collectDynamicLocally(params, callbacks) {
+    const opusId = String(params?.opusId || "").trim();
+    const dimensions = Array.isArray(params?.dimensions)
+      ? params.dimensions
+      : [];
+    const auth = normalizeAuth(params?.auth);
+    const onProgress = callbacks?.onProgress;
+    const assertNotAborted = makeAbortGuard(callbacks?.isAborted);
+
+    if (!/^\d{15,22}$/.test(opusId)) {
+      throw new Error("动态 ID 格式不正确");
+    }
+
+    const navStatus = await checkAuthStatus(auth);
+    if (auth.mode !== "guest" && !navStatus.isLogin) {
+      throw new Error(
+        auth.mode === "browser"
+          ? "当前浏览器尚未登录 bilibili.com，请先登录 B 站后再试，或切换为手动填写 Cookie"
+          : "手动填写的 Cookie 无效或已过期，请重新获取含 SESSDATA 的完整 Cookie",
+      );
+    }
+    assertNotAborted();
+
+    onProgress?.({
+      stage: "detail",
+      message: `正在解析动态 ${opusId} 详情与 UP 主信息...`,
+      current: 0,
+      total: 1,
+    });
+
+    const detailEnv = await gmGetWbiJson(
+      "https://api.bilibili.com/x/polymer/web-dynamic/v1/detail",
+      {
+        id: opusId,
+        timezone_offset: -480,
+        features: "itemOpusStyle,opusBigCover",
+      },
+      { auth, referer: `https://www.bilibili.com/opus/${opusId}` },
+    );
+
+    if (detailEnv?.code !== 0) {
+      throw new Error(
+        `获取动态详情失败 (code=${detailEnv?.code ?? "?"}): ${detailEnv?.message || detailEnv?.msg || "请检查动态 ID 或登录态"}`,
+      );
+    }
+
+    const item = detailEnv?.data?.item || {};
+    const basic = item.basic || {};
+    const modules = item.modules || {};
+    const author = modules.module_author || {};
+    const stat = modules.module_stat || {};
+    const dyn = modules.module_dynamic || {};
+
+    const upMid = String(author.mid || "");
+    if (!upMid) {
+      throw new Error("动态详情中未找到 UP 主信息，该动态可能已删除或不可见");
+    }
+
+    const roomId = await fetchLiveRoomIdLocal(upMid);
+    const pubTs = Number(author.pub_ts || 0);
+    const detail = {
+      sourceType: "dynamic",
+      targetKey: `dynamic:${opusId}`,
+      opusId,
+      upMid,
+      upName: String(author.name || `UP_${upMid}`),
+      upAvatar: normalizeAvatarUrl(author.face),
+      roomId,
+      commentOid: String(basic.comment_id_str || opusId),
+      commentType: Number(basic.comment_type || 11),
+      textSnippet: extractTextSnippet(dyn),
+      publishTime: pubTs > 0 ? pubTs : null,
+      stats: {
+        commentCount: Number(stat?.comment?.count || 0),
+        forwardCount: Number(stat?.forward?.count || 0),
+        likeCount: Number(stat?.like?.count || 0),
+      },
+      isCookieOwnerUp: Boolean(navStatus.uid && navStatus.uid === upMid),
+    };
+
+    const requestedSet = new Set(dimensions);
+    const resultDimensions = {};
+
+    if (requestedSet.has("comments")) {
+      resultDimensions.comments = await fetchCommentsShared({
+        oid: detail.commentOid,
+        type: detail.commentType,
+        upMid: detail.upMid,
+        referer: `https://www.bilibili.com/opus/${opusId}`,
+        totalHint: detail.stats.commentCount,
+        auth,
+        onProgress,
+        assertNotAborted,
+      });
+    }
+
+    const needLikes = requestedSet.has("likes");
+    const needReposts = requestedSet.has("reposts");
+    if (needLikes || needReposts) {
+      const { likesMap, repostsMap, truncated, warning } =
+        await fetchDynamicReactionsShared({
+          dynamicId: opusId,
+          needLikes,
+          needReposts,
+          forwardHint: detail.stats.forwardCount,
+          likeHint: detail.stats.likeCount,
+          auth,
+          onProgress,
+          assertNotAborted,
+        });
+      const now = Date.now();
+      if (needLikes) {
+        resultDimensions.likes = {
+          users: Array.from(likesMap.values()),
+          fetchedAt: now,
+          truncated,
+          totalReported: detail.stats.likeCount,
+          ...(warning ? { warning } : {}),
+        };
+      }
+      if (needReposts) {
+        resultDimensions.reposts = {
+          users: Array.from(repostsMap.values()),
+          fetchedAt: now,
+          truncated,
+          totalReported: detail.stats.forwardCount,
+          ...(warning ? { warning } : {}),
+        };
+      }
+    }
+
+    if (requestedSet.has("guards")) {
+      resultDimensions.guards = await fetchGuardsShared({
+        upMid: detail.upMid,
+        roomId: detail.roomId,
+        auth,
+        onProgress,
+        assertNotAborted,
+      });
+    }
+
+    const checkedMedals = [];
+    const checkedRelations = [];
+
+    if (requestedSet.has("fansClub")) {
+      const clubCandidateSet = new Set(
+        Array.isArray(params?.knownCandidateUids)
+          ? params.knownCandidateUids.map((x) => String(x))
+          : [],
+      );
+      for (const dim of ["comments", "reposts", "likes"]) {
+        for (const u of resultDimensions[dim]?.users || []) {
+          clubCandidateSet.add(u.uid);
+        }
+      }
+      const fcRes = await fetchFansClubShared({
+        upMid: detail.upMid,
+        roomId: detail.roomId,
+        candidateUids: Array.from(clubCandidateSet),
+        cachedMedalUids: params?.cachedMedalUids,
+        auth,
+        onProgress,
+        assertNotAborted,
+      });
+      resultDimensions.fansClub = fcRes.dimension;
+      checkedMedals.push(...fcRes.checkedMedals);
+    }
+
+    if (requestedSet.has("followers")) {
+      const candidateSet = new Set(
+        Array.isArray(params?.knownCandidateUids)
+          ? params.knownCandidateUids.map((x) => String(x))
+          : [],
+      );
+      for (const dim of ["comments", "reposts", "likes"]) {
+        for (const u of resultDimensions[dim]?.users || []) {
+          candidateSet.add(u.uid);
+        }
+      }
+      const flRes = await fetchFollowersShared({
+        upMid: detail.upMid,
+        isCookieOwnerUp: detail.isCookieOwnerUp,
+        navUid: navStatus.uid,
+        candidateUids: Array.from(candidateSet),
+        cachedRelationUids: params?.cachedRelationUids,
+        auth,
+        onProgress,
+        assertNotAborted,
+      });
+      resultDimensions.followers = flRes.dimension;
+      checkedRelations.push(...flRes.checkedRelations);
+    }
+
+    const warnings = [];
+    for (const dim of Object.keys(resultDimensions)) {
+      if (resultDimensions[dim]?.warning) {
+        warnings.push(resultDimensions[dim].warning);
+      }
+    }
+
+    onProgress?.({
+      stage: "done",
+      message: "动态数据采集完成",
+      current: 1,
+      total: 1,
+    });
+
+    return {
+      opusId: detail.targetKey,
+      fetchedAt: Date.now(),
+      detail,
+      dimensions: resultDimensions,
+      warnings,
+      checkedMedals,
+      checkedRelations,
+    };
+  }
+
+  /** 在 UP 主空间动态中自动定位视频同步生成的投稿动态 ID（用于获取视频转发与动态点赞） */
+  async function locateVideoLinkedDynamicId({
+    upMid,
+    aid,
+    bvid,
+    auth,
+    assertNotAborted,
+  }) {
+    let offset = "";
+    for (let page = 1; page <= 8; page++) {
+      assertNotAborted();
+      const env = await gmGetWbiJson(
+        "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space",
+        {
+          host_mid: upMid,
+          timezone_offset: -480,
+          features: "itemOpusStyle",
+          ...(offset ? { offset } : {}),
+        },
+        { auth, referer: `https://space.bilibili.com/${upMid}/dynamic` },
+      );
+      if (env?.code !== 0) break;
+      const items = Array.isArray(env?.data?.items) ? env.data.items : [];
+      for (const it of items) {
+        const archive = it?.modules?.module_dynamic?.major?.archive;
+        if (!archive) continue;
+        if (
+          (aid && String(archive.aid) === String(aid)) ||
+          (bvid &&
+            String(archive.bvid || "").toLowerCase() === bvid.toLowerCase())
+        ) {
+          const idStr = String(it?.id_str || "");
+          if (idStr) return idStr;
+        }
+      }
+      if (!env?.data?.has_more || !env?.data?.offset) break;
+      offset = String(env.data.offset);
+      await sleepWithJitter(220);
+    }
+    return "";
+  }
+
+  /** 拉取视频弹幕发送者（调用 UP 主创作中心弹幕管理接口 x/v2/dm/search，覆盖全部视频分 P） */
+  async function fetchVideoDanmakuShared({
+    pages,
+    bvid,
+    totalHint,
+    auth,
+    onProgress,
+    assertNotAborted,
+  }) {
+    const userMap = new Map();
+    let truncated = false;
+    let warning;
+    const validPages = Array.isArray(pages) ? pages : [];
+
+    for (let idx = 0; idx < validPages.length; idx++) {
+      const p = validPages[idx];
+      const cid = String(p?.cid || "");
+      if (!cid) continue;
+
+      let pn = 1;
+      let totalPages = 1;
+      while (pn <= totalPages && pn <= 60) {
+        assertNotAborted();
+        const query = new URLSearchParams({
+          type: "1",
+          oid: cid,
+          pn: String(pn),
+          ps: "50",
+        });
+        const env = await gmGetJson(
+          `https://api.bilibili.com/x/v2/dm/search?${query.toString()}`,
+          {
+            auth,
+            referer: `https://member.bilibili.com/platform/interact-mgr/danmu`,
+            origin: "https://member.bilibili.com",
+          },
+        );
+        if (env?.code !== 0) {
+          warning =
+            env?.code === -403 || env?.code === 36104 || env?.code === -101
+              ? `获取视频弹幕发送者受限 (code=${env?.code})：B 站仅允许该视频 UP 主本人通过创作中心弹幕管理接口获取明文 UID 与昵称。`
+              : `视频弹幕拉取在第 ${pn} 页中断 (code=${env?.code ?? "?"}): ${env?.message || env?.msg || "接口权限受限"}`;
+          truncated = true;
+          break;
+        }
+        const data = env.data || {};
+        const pageInfo = data.page || {};
+        const totalCount = Number(pageInfo.count || 0);
+        const pageSize = Number(pageInfo.size || 50) || 50;
+        totalPages = Math.max(
+          1,
+          Number(pageInfo.total || Math.ceil(totalCount / pageSize)),
+        );
+        const list = Array.isArray(data.result) ? data.result : [];
+        for (const dm of list) {
+          const uid = String(dm?.mid || "");
+          if (!uid || userMap.has(uid)) continue;
+          userMap.set(uid, {
+            uid,
+            uname: String(dm?.uname || `UID_${uid}`),
+            avatar: "",
+            commentText: String(dm?.content || "").trim().slice(0, 120),
+            actionTime: Number(dm?.ctime || 0) || undefined,
+          });
+        }
+        onProgress?.({
+          stage: "danmaku",
+          message: `正在拉取视频弹幕发送者（P${idx + 1} 第 ${pn}/${totalPages} 页，已去重 ${userMap.size} 人）`,
+          current: userMap.size,
+          total: totalHint || undefined,
+        });
+        if (list.length === 0) break;
+        pn += 1;
+        await sleepWithJitter(240);
+      }
+      if (warning) break;
+    }
+
+    return {
+      users: Array.from(userMap.values()),
+      fetchedAt: Date.now(),
+      truncated,
+      totalReported: totalHint || userMap.size,
+      ...(warning ? { warning } : {}),
+      // 保留引用用于诊断
+      _bvid: bvid,
+    };
+  }
+
+  /** 拉取 UP 主消息中心「收到的赞」中针对该视频的点赞人名单 */
+  async function fetchVideoMsgfeedLikes({
+    aid,
+    bvid,
+    auth,
+    onProgress,
+    assertNotAborted,
+  }) {
+    const userMap = new Map();
+    let matchedCardId = "";
+    let cursorId = "";
+    let cursorTime = "";
+    let warning;
+
+    // 1. 扫描「收到的赞」列表找到该视频对应的 card_id
+    for (let page = 1; page <= 15; page++) {
+      assertNotAborted();
+      const query = new URLSearchParams({
+        platform: "web",
+        mobi_app: "web",
+        build: "0",
+      });
+      if (cursorId) query.set("id", cursorId);
+      if (cursorTime) query.set("like_time", cursorTime);
+      const env = await gmGetJson(
+        `https://api.bilibili.com/x/msgfeed/like?${query.toString()}`,
+        {
+          auth,
+          referer: "https://message.bilibili.com/",
+          origin: "https://message.bilibili.com",
+        },
+      );
+      if (env?.code !== 0) {
+        warning = `消息中心「收到的赞」访问受限 (code=${env?.code ?? "?"})`;
+        break;
+      }
+
+      const batches = [
+        ...(Array.isArray(env?.data?.latest?.items)
+          ? env.data.latest.items
+          : []),
+        ...(Array.isArray(env?.data?.total?.items) ? env.data.total.items : []),
+      ];
+
+      for (const rec of batches) {
+        const it = rec?.item || {};
+        const isSameArchive =
+          (String(it.business || "") === "archive" &&
+            String(it.item_id || "") === String(aid)) ||
+          (bvid &&
+            String(it.uri || "")
+              .toLowerCase()
+              .includes(bvid.toLowerCase()));
+        if (!isSameArchive) continue;
+
+        matchedCardId = String(rec?.id || "");
+        for (const u of Array.isArray(rec?.users) ? rec.users : []) {
+          const uid = String(u?.mid || "");
+          if (!uid || userMap.has(uid)) continue;
+          userMap.set(uid, {
+            uid,
+            uname: String(u?.nickname || `UID_${uid}`),
+            avatar: normalizeAvatarUrl(u?.avatar),
+          });
+        }
+        break;
+      }
+
+      if (matchedCardId) break;
+      const cursor = env?.data?.total?.cursor || {};
+      if (cursor.is_end || !cursor.id) break;
+      cursorId = String(cursor.id);
+      cursorTime = String(cursor.time || "");
+      await sleepWithJitter(230);
+    }
+
+    // 2. 分页展开该视频点赞卡片的全部点赞人详情
+    if (matchedCardId) {
+      let pn = 1;
+      let lastMid = "";
+      while (pn <= 40) {
+        assertNotAborted();
+        const query = new URLSearchParams({
+          card_id: matchedCardId,
+          pn: String(pn),
+          platform: "web",
+          mobi_app: "web",
+        });
+        if (lastMid) query.set("last_mid", lastMid);
+        const env = await gmGetJson(
+          `https://api.bilibili.com/x/msgfeed/like_detail?${query.toString()}`,
+          {
+            auth,
+            referer: "https://message.bilibili.com/",
+            origin: "https://message.bilibili.com",
+          },
+        );
+        if (env?.code !== 0) break;
+        const items = Array.isArray(env?.data?.items) ? env.data.items : [];
+        for (const entry of items) {
+          const u = entry?.user || entry || {};
+          const uid = String(u?.mid || "");
+          if (!uid || userMap.has(uid)) continue;
+          userMap.set(uid, {
+            uid,
+            uname: String(u?.nickname || u?.uname || `UID_${uid}`),
+            avatar: normalizeAvatarUrl(u?.avatar || u?.face),
+          });
+        }
+        onProgress?.({
+          stage: "likes",
+          message: `正在拉取视频「收到的赞」详情（第 ${pn} 页，已获取 ${userMap.size} 人）`,
+          current: userMap.size,
+        });
+        if (items.length < 20) break;
+        const tail = items[items.length - 1];
+        lastMid = String(tail?.user?.mid || tail?.mid || "");
+        pn += 1;
+        await sleepWithJitter(230);
+      }
+    }
+
+    return { userMap, matched: Boolean(matchedCardId), warning };
+  }
+
+  /** 模式 2：视频抽选全量本机采集 */
+  async function collectVideoLocally(params, callbacks) {
+    const bvid = String(params?.bvid || "").trim();
+    const aidInput = String(params?.aid || "").trim();
+    const linkedOpusInput = String(params?.linkedOpusId || "").trim();
+    const dimensions = Array.isArray(params?.dimensions)
+      ? params.dimensions
+      : [];
+    const auth = normalizeAuth(params?.auth);
+    const onProgress = callbacks?.onProgress;
+    const assertNotAborted = makeAbortGuard(callbacks?.isAborted);
+
+    if (!bvid && !aidInput) {
+      throw new Error("请提供有效的视频 BV 号或 av 号");
+    }
+
+    const navStatus = await checkAuthStatus(auth);
+    if (auth.mode !== "guest" && !navStatus.isLogin) {
+      throw new Error(
+        auth.mode === "browser"
+          ? "当前浏览器尚未登录 bilibili.com，请先登录 B 站后再试，或切换为手动填写 Cookie"
+          : "手动填写的 Cookie 无效或已过期，请重新获取含 SESSDATA 的完整 Cookie",
+      );
+    }
+    assertNotAborted();
+
+    onProgress?.({
+      stage: "detail",
+      message: `正在解析视频 ${bvid || `av${aidInput}`} 信息与分 P 列表...`,
+      current: 0,
+      total: 1,
+    });
+
+    const viewQuery = bvid
+      ? `bvid=${encodeURIComponent(bvid)}`
+      : `aid=${encodeURIComponent(aidInput)}`;
+    const viewEnv = await gmGetJson(
+      `https://api.bilibili.com/x/web-interface/view?${viewQuery}`,
+      {
+        auth,
+        referer: bvid
+          ? `https://www.bilibili.com/video/${bvid}`
+          : `https://www.bilibili.com/video/av${aidInput}`,
+      },
+    );
+
+    if (viewEnv?.code !== 0 || !viewEnv?.data?.aid) {
+      throw new Error(
+        `获取视频信息失败 (code=${viewEnv?.code ?? "?"}): ${viewEnv?.message || viewEnv?.msg || "请检查 BV/av 号是否正确"}`,
+      );
+    }
+
+    const vData = viewEnv.data;
+    const aid = String(vData.aid);
+    const resolvedBvid = String(vData.bvid || bvid);
+    const owner = vData.owner || {};
+    const stat = vData.stat || {};
+    const upMid = String(owner.mid || "");
+    const pages = Array.isArray(vData.pages) ? vData.pages : [];
+    const roomId = upMid ? await fetchLiveRoomIdLocal(upMid) : null;
+
+    const requestedSet = new Set(dimensions);
+    const isCookieOwnerUp = Boolean(navStatus.uid && navStatus.uid === upMid);
+
+    // 若勾选了转发或点赞，自动定位该视频关联的投稿动态 ID
+    let linkedDynamicId = /^\d{15,22}$/.test(linkedOpusInput)
+      ? linkedOpusInput
+      : "";
+    if (!linkedDynamicId && (requestedSet.has("reposts") || requestedSet.has("likes"))) {
+      onProgress?.({
+        stage: "detail",
+        message: "正在定位视频关联的同步动态（用于拉取转发与动态赞）...",
+        current: 0,
+        total: 1,
+      });
+      linkedDynamicId = await locateVideoLinkedDynamicId({
+        upMid,
+        aid,
+        bvid: resolvedBvid,
+        auth,
+        assertNotAborted,
+      });
+    }
+
+    const detail = {
+      sourceType: "video",
+      targetKey: `video:${resolvedBvid}`,
+      opusId: `video:${resolvedBvid}`,
+      bvid: resolvedBvid,
+      aid,
+      linkedDynamicId: linkedDynamicId || undefined,
+      upMid,
+      upName: String(owner.name || `UP_${upMid}`),
+      upAvatar: normalizeAvatarUrl(owner.face),
+      roomId,
+      commentOid: aid,
+      commentType: 1,
+      textSnippet: String(vData.title || "").slice(0, 140),
+      publishTime: Number(vData.pubdate || 0) || null,
+      stats: {
+        commentCount: Number(stat.reply || 0),
+        forwardCount: Number(stat.share || 0),
+        likeCount: Number(stat.like || 0),
+        danmakuCount: Number(stat.danmaku || 0),
+        favoriteCount: Number(stat.favorite || 0),
+        coinCount: Number(stat.coin || 0),
+      },
+      isCookieOwnerUp,
+    };
+
+    const resultDimensions = {};
+
+    // 1) 视频评论（type=1, oid=aid）
+    if (requestedSet.has("comments")) {
+      resultDimensions.comments = await fetchCommentsShared({
+        oid: aid,
+        type: 1,
+        upMid,
+        referer: `https://www.bilibili.com/video/${resolvedBvid}`,
+        totalHint: detail.stats.commentCount,
+        auth,
+        onProgress,
+        assertNotAborted,
+      });
+    }
+
+    // 2) 视频弹幕（UP 主创作中心接口，覆盖所有分 P）
+    if (requestedSet.has("danmaku")) {
+      const dmRes = await fetchVideoDanmakuShared({
+        pages,
+        bvid: resolvedBvid,
+        totalHint: detail.stats.danmakuCount,
+        auth,
+        onProgress,
+        assertNotAborted,
+      });
+      delete dmRes._bvid;
+      resultDimensions.danmaku = dmRes;
+    }
+
+    // 3) 视频转发 & 点赞
+    const needReposts = requestedSet.has("reposts");
+    const needLikes = requestedSet.has("likes");
+    if (needReposts || needLikes) {
+      const mergedLikesMap = new Map();
+      const mergedRepostsMap = new Map();
+      let reactionTruncated = false;
+      const likeWarnings = [];
+      let repostWarning;
+
+      if (linkedDynamicId) {
+        const reactRes = await fetchDynamicReactionsShared({
+          dynamicId: linkedDynamicId,
+          needLikes,
+          needReposts,
+          forwardHint: detail.stats.forwardCount,
+          likeHint: detail.stats.likeCount,
+          auth,
+          onProgress,
+          assertNotAborted,
+        });
+        for (const [k, v] of reactRes.likesMap) mergedLikesMap.set(k, v);
+        for (const [k, v] of reactRes.repostsMap) mergedRepostsMap.set(k, v);
+        if (reactRes.truncated) reactionTruncated = true;
+        if (reactRes.warning) {
+          if (needReposts) repostWarning = reactRes.warning;
+          if (needLikes) likeWarnings.push(reactRes.warning);
+        }
+      } else if (needReposts) {
+        repostWarning =
+          "未在 UP 主近期空间动态中自动匹配到该视频的投稿动态（可能发布较早），可在视频输入框下方选填该视频对应的动态 ID 后重试。";
+      }
+
+      if (needLikes) {
+        if (isCookieOwnerUp) {
+          const msgRes = await fetchVideoMsgfeedLikes({
+            aid,
+            bvid: resolvedBvid,
+            auth,
+            onProgress,
+            assertNotAborted,
+          });
+          for (const [k, v] of msgRes.userMap) {
+            if (!mergedLikesMap.has(k)) mergedLikesMap.set(k, v);
+          }
+          if (msgRes.warning) likeWarnings.push(msgRes.warning);
+          if (!msgRes.matched && mergedLikesMap.size === 0) {
+            likeWarnings.push(
+              "未在消息中心「收到的赞」近期记录中找到该视频卡片（B 站消息中心仅保留近期点赞明细）。",
+            );
+          } else if (detail.stats.likeCount > mergedLikesMap.size) {
+            reactionTruncated = true;
+            likeWarnings.push(
+              `视频总点赞 ${detail.stats.likeCount}，受 B 站「收到的赞」保留窗口限制当前聚合到 ${mergedLikesMap.size} 名点赞用户。`,
+            );
+          }
+        } else {
+          reactionTruncated = true;
+          likeWarnings.push(
+            "B 站不向非稿件 UP 主开放视频本身点赞人名单；当前已尽可能合并视频同步动态的点赞用户（如需更全视频点赞名单，请用稿件 UP 主本人账号登录）。",
+          );
+        }
+      }
+
+      const now = Date.now();
+      if (needReposts) {
+        resultDimensions.reposts = {
+          users: Array.from(mergedRepostsMap.values()),
+          fetchedAt: now,
+          truncated: reactionTruncated,
+          totalReported: detail.stats.forwardCount,
+          ...(repostWarning ? { warning: repostWarning } : {}),
+        };
+      }
+      if (needLikes) {
+        resultDimensions.likes = {
+          users: Array.from(mergedLikesMap.values()),
+          fetchedAt: now,
+          truncated: reactionTruncated,
+          totalReported: detail.stats.likeCount,
+          ...(likeWarnings.length > 0
+            ? { warning: likeWarnings.join("；") }
+            : {}),
+        };
+      }
+    }
+
+    if (requestedSet.has("guards")) {
+      resultDimensions.guards = await fetchGuardsShared({
+        upMid,
+        roomId,
+        auth,
+        onProgress,
+        assertNotAborted,
+      });
+    }
+
+    const checkedMedals = [];
+    const checkedRelations = [];
+
+    if (requestedSet.has("fansClub")) {
+      const clubCandidateSet = new Set(
+        Array.isArray(params?.knownCandidateUids)
+          ? params.knownCandidateUids.map((x) => String(x))
+          : [],
+      );
+      for (const dim of ["comments", "danmaku", "reposts", "likes"]) {
+        for (const u of resultDimensions[dim]?.users || []) {
+          clubCandidateSet.add(u.uid);
+        }
+      }
+      const fcRes = await fetchFansClubShared({
+        upMid,
+        roomId,
+        candidateUids: Array.from(clubCandidateSet),
+        cachedMedalUids: params?.cachedMedalUids,
+        auth,
+        onProgress,
+        assertNotAborted,
+      });
+      resultDimensions.fansClub = fcRes.dimension;
+      checkedMedals.push(...fcRes.checkedMedals);
+    }
+
+    if (requestedSet.has("followers")) {
+      const candidateSet = new Set(
+        Array.isArray(params?.knownCandidateUids)
+          ? params.knownCandidateUids.map((x) => String(x))
+          : [],
+      );
+      for (const dim of ["comments", "danmaku", "reposts", "likes"]) {
+        for (const u of resultDimensions[dim]?.users || []) {
+          candidateSet.add(u.uid);
+        }
+      }
+      const flRes = await fetchFollowersShared({
+        upMid,
+        isCookieOwnerUp,
+        navUid: navStatus.uid,
+        candidateUids: Array.from(candidateSet),
+        cachedRelationUids: params?.cachedRelationUids,
+        auth,
+        onProgress,
+        assertNotAborted,
+      });
+      resultDimensions.followers = flRes.dimension;
+      checkedRelations.push(...flRes.checkedRelations);
+    }
+
+    const warnings = [];
+    for (const dim of Object.keys(resultDimensions)) {
+      if (resultDimensions[dim]?.warning) {
+        warnings.push(resultDimensions[dim].warning);
+      }
+    }
+
+    onProgress?.({
+      stage: "done",
+      message: "视频数据采集完成",
+      current: 1,
+      total: 1,
+    });
+
+    return {
+      opusId: detail.targetKey,
+      fetchedAt: Date.now(),
+      detail,
+      dimensions: resultDimensions,
+      warnings,
+      checkedMedals,
+      checkedRelations,
+    };
+  }
+
+  /** 模式 3：全局抽选（不填 UID，直接以当前本机已登录的 B 站账号作为目标 UP 主） */
+  async function collectGlobalLocally(params, callbacks) {
+    const dimensions = Array.isArray(params?.dimensions)
+      ? params.dimensions
+      : [];
+    const auth = normalizeAuth(params?.auth);
+    const onProgress = callbacks?.onProgress;
+    const assertNotAborted = makeAbortGuard(callbacks?.isAborted);
+
+    if (auth.mode === "guest") {
+      throw new Error(
+        "全局抽选需使用当前已登录的 B 站账号，请先开启「无感调用浏览器登录态」开关或手动填写 Cookie",
+      );
+    }
+
+    const navStatus = await checkAuthStatus(auth);
+    if (!navStatus.isLogin || !navStatus.uid) {
+      throw new Error(
+        auth.mode === "browser"
+          ? "当前浏览器尚未登录 bilibili.com，请先登录 B 站后再使用全局抽选"
+          : "手动填写的 Cookie 无效或已过期，请重新获取含 SESSDATA 的完整 Cookie",
+      );
+    }
+    const upMid = navStatus.uid;
+    assertNotAborted();
+
+    onProgress?.({
+      stage: "detail",
+      message: `正在读取当前登录账号 ${navStatus.uname || `UID ${upMid}`} 信息与直播间...`,
+      current: 0,
+      total: 1,
+    });
+
+    const cardEnv = await gmGetJson(
+      `https://api.bilibili.com/x/web-interface/card?mid=${encodeURIComponent(upMid)}&photo=false`,
+      { auth, referer: `https://space.bilibili.com/${upMid}` },
+    );
+    const card = cardEnv?.code === 0 ? cardEnv?.data?.card || {} : {};
+    const roomId = await fetchLiveRoomIdLocal(upMid);
+    const followerTotal = Number(cardEnv?.data?.follower ?? card?.fans ?? 0);
+
+    const detail = {
+      sourceType: "global",
+      targetKey: `global:${upMid}`,
+      opusId: `global:${upMid}`,
+      upMid,
+      upName: String(card.name || navStatus.uname || `UP_${upMid}`),
+      upAvatar: normalizeAvatarUrl(card.face || navStatus.face),
+      roomId,
+      commentOid: "",
+      commentType: 0,
+      textSnippet: `全局抽选 · ${String(card.name || navStatus.uname || `UP_${upMid}`)}（粉丝 ${followerTotal} 人）`,
+      publishTime: null,
+      stats: {
+        commentCount: 0,
+        forwardCount: 0,
+        likeCount: 0,
+        followerCount: followerTotal,
+      },
+      isCookieOwnerUp: true,
+    };
+
+    const requestedSet = new Set(dimensions);
+    const resultDimensions = {};
+
+    if (requestedSet.has("guards")) {
+      resultDimensions.guards = await fetchGuardsShared({
+        upMid,
+        roomId,
+        auth,
+        onProgress,
+        assertNotAborted,
+      });
+    }
+
+    const checkedMedals = [];
+    const checkedRelations = [];
+
+    if (requestedSet.has("followers")) {
+      const candidateSet = new Set();
+      for (const u of resultDimensions.guards?.users || []) {
+        candidateSet.add(u.uid);
+      }
+      const flRes = await fetchFollowersShared({
+        upMid,
+        isCookieOwnerUp: true,
+        navUid: navStatus.uid,
+        candidateUids: Array.from(candidateSet),
+        cachedRelationUids: params?.cachedRelationUids,
+        auth,
+        onProgress,
+        assertNotAborted,
+      });
+      resultDimensions.followers = flRes.dimension;
+      checkedRelations.push(...flRes.checkedRelations);
+    }
+
+    if (requestedSet.has("fansClub")) {
+      // 若同时拉了粉丝列表，将粉丝一并交由 MedalWall 补查（跳过已缓存 UID）
+      const followerUids = (resultDimensions.followers?.users || []).map(
+        (u) => u.uid,
+      );
+      const fcRes = await fetchFansClubShared({
+        upMid,
+        roomId,
+        candidateUids: followerUids,
+        cachedMedalUids: params?.cachedMedalUids,
+        auth,
+        onProgress,
+        assertNotAborted,
+      });
+      resultDimensions.fansClub = fcRes.dimension;
+      checkedMedals.push(...fcRes.checkedMedals);
+    }
+
+    const warnings = [];
+    for (const dim of Object.keys(resultDimensions)) {
+      if (resultDimensions[dim]?.warning) {
+        warnings.push(resultDimensions[dim].warning);
+      }
+    }
+
+    onProgress?.({
+      stage: "done",
+      message: "全局身份名单采集完成",
+      current: 1,
+      total: 1,
+    });
+
+    return {
+      opusId: detail.targetKey,
+      fetchedAt: Date.now(),
+      detail,
+      dimensions: resultDimensions,
+      warnings,
+      checkedMedals,
+      checkedRelations,
+    };
+  }
+
+  /** 过滤富化：拉取用户名片（LV 等级 / 关注数 / 粉丝数） */
+  async function fetchUserCard(params) {
+    const cleanUid = String(params?.uid || "").trim();
+    if (!/^\d+$/.test(cleanUid)) throw new Error("非法 UID");
+    const json = await gmGetJson(
+      `https://api.bilibili.com/x/web-interface/card?mid=${cleanUid}&photo=false`,
+      { auth: params?.auth, referer: `https://space.bilibili.com/${cleanUid}` },
+    );
+    if (json?.code !== 0) {
+      throw new Error(`名片查询失败 (code=${json?.code ?? "?"})`);
+    }
+    const card = json?.data?.card || {};
+    const level = Number(card?.level_info?.current_level ?? -1);
+    const following = Number(card?.attention ?? card?.friend ?? -1);
+    const follower = Number(json?.data?.follower ?? card?.fans ?? -1);
+    return {
+      uid: cleanUid,
+      level: Number.isFinite(level) && level >= 0 ? level : null,
+      following: Number.isFinite(following) && following >= 0 ? following : null,
+      follower: Number.isFinite(follower) && follower >= 0 ? follower : null,
+      avatar: normalizeAvatarUrl(card?.face || ""),
+      uname: String(card?.name || ""),
+    };
+  }
+
+  /** 过滤富化：拉取用户最近 5 条动态 */
+  async function fetchUserRecentDynamics(params) {
+    const cleanUid = String(params?.uid || "").trim();
+    if (!/^\d+$/.test(cleanUid)) throw new Error("非法 UID");
+    const json = await gmGetWbiJson(
+      "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space",
+      {
+        host_mid: cleanUid,
+        timezone_offset: -480,
+        features: "itemOpusStyle",
+      },
+      {
+        auth: params?.auth,
+        referer: `https://space.bilibili.com/${cleanUid}/dynamic`,
+      },
+    );
+    if (json?.code !== 0) {
+      throw new Error(`动态拉取失败 (code=${json?.code ?? "?"})`);
+    }
+    const rawItems = Array.isArray(json?.data?.items) ? json.data.items : [];
+    const items = rawItems.slice(0, 5).map((item) => {
+      const type = String(item?.type || "");
+      const dyn = item?.modules?.module_dynamic || {};
+      const descText = String(dyn?.desc?.text || "");
+      const origDyn = item?.orig?.modules?.module_dynamic || {};
+      const origDesc = String(origDyn?.desc?.text || "");
+      const origOpusTitle = String(origDyn?.major?.opus?.title || "");
+      const origOpusText = String(origDyn?.major?.opus?.summary?.text || "");
+      const hasLotteryIcon = Boolean(
+        origDyn?.additional?.type === "ADDITIONAL_TYPE_LOTTERY" ||
+        dyn?.additional?.type === "ADDITIONAL_TYPE_LOTTERY",
+      );
+      return {
+        id: String(item?.id_str || ""),
+        type,
+        isForward: type === "DYNAMIC_TYPE_FORWARD",
+        text: descText.slice(0, 180),
+        origText: [origOpusTitle, origOpusText, origDesc]
+          .filter(Boolean)
+          .join(" ")
+          .slice(0, 260),
+        hasOfficialLottery: hasLotteryIcon,
+      };
+    });
+    return { uid: cleanUid, items };
+  }
+
+  /** 辅助核验非本人 UP 的候选人公开关注列表 */
+  async function checkCandidateFollowsUp(params) {
+    const cleanUid = String(params?.uid || "").trim();
+    const cleanUp = String(params?.targetUpMid || "").trim();
+    if (!/^\d+$/.test(cleanUid) || !/^\d+$/.test(cleanUp)) {
+      return { status: "unknown" };
+    }
+    for (let pn = 1; pn <= 5; pn++) {
+      const json = await gmGetJson(
+        `https://api.bilibili.com/x/relation/followings?vmid=${cleanUid}&pn=${pn}&ps=50&order=desc`,
+        {
+          auth: params?.auth,
+          referer: `https://space.bilibili.com/${cleanUid}/fans/follow`,
+        },
+      );
+      if (json?.code === 22115) return { status: "private" };
+      if (json?.code !== 0) return { status: "unknown" };
+      const list = Array.isArray(json?.data?.list) ? json.data.list : [];
+      if (list.some((u) => String(u?.mid) === cleanUp)) {
+        return { status: "followed" };
+      }
+      if (list.length < 50) return { status: "not_followed" };
+    }
+    return { status: "unknown" };
+  }
+
+  /** 单人灯牌查询（用于增量补查未缓存灯牌的候选人，返回正负结论并包含熄灭状态） */
+  async function fetchUserMedalWall(params) {
+    const cleanUid = String(params?.uid || "").trim();
+    const cleanUp = String(params?.targetUpMid || "").trim();
+    if (!/^\d+$/.test(cleanUid) || !/^\d+$/.test(cleanUp)) {
+      throw new Error("非法 UID");
+    }
+    const wallEnv = await gmGetJson(
+      `https://api.live.bilibili.com/xlive/web-ucenter/user/MedalWall?target_id=${encodeURIComponent(cleanUid)}`,
+      {
+        auth: params?.auth,
+        referer: `https://space.bilibili.com/${cleanUid}`,
+        origin: "https://space.bilibili.com",
+      },
+    );
+    if (wallEnv?.code !== 0) {
+      throw new Error(`勋章墙查询失败 (code=${wallEnv?.code ?? "?"})`);
+    }
+    const wallData = wallEnv.data || {};
+    const medals = Array.isArray(wallData.list) ? wallData.list : [];
+    const matched = medals.find(
+      (m) => String(m?.medal_info?.target_id || "") === cleanUp,
+    );
+    if (matched?.medal_info) {
+      const info = matched.medal_info;
+      const guardLv = Number(info.guard_level || 0);
+      return {
+        uid: cleanUid,
+        hasMedal: true,
+        medalLevel: Number(info.level || 0),
+        medalName: String(info.medal_name || ""),
+        medalLighted: Boolean(extractMedalLighted(info, guardLv)),
+        guardLevel: guardLv,
+      };
+    }
+    return {
+      uid: cleanUid,
+      hasMedal: false,
+      medalLevel: 0,
+      medalName: "",
+      medalLighted: false,
+      guardLevel: 0,
+    };
+  }
+
+  // ==========================================================================
+  // 四、唯一签名调用入口（所有内部能力严格隐藏在闭包内，拒绝任何未签名调用）
+  // ==========================================================================
+  const HANDLERS = {
+    checkAuthStatus: (payload) => checkAuthStatus(payload?.auth),
+    collectDynamic: (payload, cbs) => collectDynamicLocally(payload, cbs),
+    collectVideo: (payload, cbs) => collectVideoLocally(payload, cbs),
+    collectGlobal: (payload, cbs) => collectGlobalLocally(payload, cbs),
+    fetchUserCard: (payload) => fetchUserCard(payload),
+    fetchUserMedalWall: (payload) => fetchUserMedalWall(payload),
+    fetchUserRecentDynamics: (payload) => fetchUserRecentDynamics(payload),
+    checkCandidateFollowsUp: (payload) => checkCandidateFollowsUp(payload),
+  };
+
+  async function invoke(signedEnvelope, callbacks) {
+    const payload = await verifySignedEnvelope(signedEnvelope);
+    const handler = HANDLERS[signedEnvelope.method];
+    if (typeof handler !== "function") {
+      throw new Error(`未知的桥接方法：${signedEnvelope.method}`);
+    }
+    return await handler(payload, callbacks || {});
+  }
+
+  const bridge = Object.freeze({
+    version: BRIDGE_VERSION,
+    allowedHost: "biliselection.nanorocky.top",
+    authScheme: AUTH_SCHEME,
+    supportsSignedInvoke: true,
+    invoke,
+  });
+
+  try {
+    Object.defineProperty(targetWin, "__MEOW_BILI_BRIDGE__", {
+      value: bridge,
+      writable: false,
+      configurable: false,
+    });
+  } catch {
+    targetWin.__MEOW_BILI_BRIDGE__ = bridge;
+  }
+
+  targetWin.dispatchEvent(
+    new CustomEvent("meow-bili-bridge-ready", {
+      detail: {
+        version: BRIDGE_VERSION,
+        authScheme: AUTH_SCHEME,
+      },
+    }),
+  );
+})();
