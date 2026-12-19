@@ -33,8 +33,49 @@ export function getBiliBridge(): MeowBiliBridge | null {
   return window.__MEOW_BILI_BRIDGE__ ?? null;
 }
 
-export const MIN_BRIDGE_VERSION = "1.2";
+/** 由构建脚本自动从 public/meow-bili-bridge.user.js 的 @version 读取，绝不手写硬编码 */
+export const LATEST_BRIDGE_VERSION: string =
+  typeof __BRIDGE_LATEST_VERSION__ === "string"
+    ? __BRIDGE_LATEST_VERSION__
+    : "";
 
+/** 前端正常运行所依赖的桥接能力清单（基于协议 + 能力协商，而非写死版本号） */
+const REQUIRED_BRIDGE_CAPABILITIES: readonly string[] = [
+  "checkAuthStatus",
+  "collectDynamic",
+  "collectVideo",
+  "collectGlobal",
+  "fetchUserCard",
+  "fetchUserMedalWall",
+  "fetchUserRecentDynamics",
+  "checkCandidateFollowsUp",
+];
+
+/** 格式化最新版本号文案（如 "v1.2"，若未注入则回退 "最新版"） */
+export function getLatestBridgeLabel(): string {
+  return LATEST_BRIDGE_VERSION ? `v${LATEST_BRIDGE_VERSION}` : "最新版";
+}
+
+/** 轻量级数字版本号比较：a < b 返回 -1，相等返回 0，a > b 返回 1 */
+export function compareVersions(a: string, b: string): number {
+  const pa = String(a || "")
+    .replace(/^v/i, "")
+    .split(".")
+    .map((n) => Number.parseInt(n, 10) || 0);
+  const pb = String(b || "")
+    .replace(/^v/i, "")
+    .split(".")
+    .map((n) => Number.parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const va = pa[i] ?? 0;
+    const vb = pb[i] ?? 0;
+    if (va !== vb) return va > vb ? 1 : -1;
+  }
+  return 0;
+}
+
+/** 检测已安装桥接是否满足签名协议与全部必需能力（不再硬编码最低版本号） */
 export function isBridgeV3Ready(bridge: MeowBiliBridge | null): boolean {
   if (
     !bridge ||
@@ -44,10 +85,20 @@ export function isBridgeV3Ready(bridge: MeowBiliBridge | null): boolean {
   ) {
     return false;
   }
-  const [maj = 0, min = 0] = String(bridge.version || "")
-    .split(".")
-    .map((n) => Number.parseInt(n, 10) || 0);
-  return maj > 1 || (maj === 1 && min >= 2);
+  if (Array.isArray(bridge.capabilities)) {
+    return REQUIRED_BRIDGE_CAPABILITIES.every((cap) =>
+      bridge.capabilities!.includes(cap),
+    );
+  }
+  return true;
+}
+
+/** 判断是否存在可供用户选择更新的更高版本脚本（非阻断提示） */
+export function isBridgeUpdateAvailable(
+  bridge: MeowBiliBridge | null,
+): boolean {
+  if (!bridge || !LATEST_BRIDGE_VERSION || !bridge.version) return false;
+  return compareVersions(bridge.version, LATEST_BRIDGE_VERSION) < 0;
 }
 
 export function ensureSignedBridgeReady(): MeowBiliBridge {
@@ -59,7 +110,7 @@ export function ensureSignedBridgeReady(): MeowBiliBridge {
   }
   if (!isBridgeV3Ready(bridge)) {
     throw new Error(
-      `检测到旧版油猴桥接脚本（v${bridge.version}），请点击顶部「升级安全桥接 v${MIN_BRIDGE_VERSION}」并刷新页面~`,
+      `当前油猴桥接脚本（v${bridge.version}）缺少最新签名或缓存能力，请点击顶部「升级安全桥接 ${getLatestBridgeLabel()}」并刷新页面~`,
     );
   }
   return bridge;
@@ -460,7 +511,7 @@ export async function enrichCandidatesLocally(params: {
 
   if (!isBridgeV3Ready(bridge)) {
     warnings.push(
-      `有 ${totalTasks} 项过滤数据（名片/近 5 条动态）未命中本地缓存，因尚未安装 v${MIN_BRIDGE_VERSION} 安全桥接脚本，已跳过网络拉取。`,
+      `有 ${totalTasks} 项过滤数据（名片/近 5 条动态）未命中本地缓存，因尚未安装最新安全桥接脚本（${getLatestBridgeLabel()}），已跳过网络拉取。`,
     );
     return { enriched: cloned, warnings, usedLocalCache };
   }

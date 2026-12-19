@@ -1,12 +1,18 @@
 // ==UserScript==
-// @name         猫猫小破站抽奖助手 · 本机安全签名桥接脚本
+// @name         猫猫小破站抽选助手 · 安全签名桥接脚本
 // @namespace    https://biliselection.nanorocky.top/
-// @version      1.2
-// @description  严格绑定 biliselection.nanorocky.top，采用 ECDSA P-256 非对称验签 + 1 秒混淆时间戳 + 一次性 Nonce 防重放保护；全量本机直连 B 站接口（支持动态 / 视频 / 全局抽选与无感浏览器登录态），零后端、Cookie 永不外传
+// @version      1.4
+// @description  严格绑定 biliselection.nanorocky.top，采用 ECDSA P-256 非对称验签 + 1 秒混淆时间戳 + 一次性 Nonce 防重放保护；全量直连 B 站接口（支持动态 / 视频 / 全局抽选与无感浏览器登录态），零后端、Cookie 永不外传
 // @author       NanoRocky
+// @license      AGPL-3.0-only
+// @homepageURL  https://biliselection.nanorocky.top/
+// @supportURL   https://github.com/NanoRocky/meow_bili_selection/issues
+// @icon         data:image/png;base64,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
+// @downloadURL  https://github.com/NanoRocky/meow_bili_selection/raw/main/public/meow-bili-bridge.user.js
+// @downloadURL  https://greasyfork.org/zh-CN/scripts/611761
+// @updateURL    https://github.com/NanoRocky/meow_bili_selection/raw/main/public/meow-bili-bridge.user.js
+// @updateURL    https://greasyfork.org/zh-CN/scripts/611761
 // @match        https://biliselection.nanorocky.top/*
-// @match        http://localhost:*/*
-// @match        http://127.0.0.1:*/*
 // @connect      api.bilibili.com
 // @connect      api.live.bilibili.com
 // @grant        GM_xmlhttpRequest
@@ -17,7 +23,18 @@
 (function () {
   "use strict";
 
-  const BRIDGE_VERSION = "1.2";
+  // 运行时直接从油猴管理器注入的 GM_info.script.version 读取顶部 @version，避免硬编码重复维护
+  const gmInfoObj =
+    typeof GM_info !== "undefined"
+      ? GM_info
+      : typeof globalThis !== "undefined"
+        ? globalThis.GM_info
+        : undefined;
+  const BRIDGE_VERSION =
+    typeof gmInfoObj?.script?.version === "string" &&
+      gmInfoObj.script.version.trim()
+      ? gmInfoObj.script.version.trim()
+      : "0.0.0";
   const ALLOWED_PROD_ORIGIN = "https://biliselection.nanorocky.top";
   const AUTH_SCHEME = "ECDSA-P256-TS1S-V3";
   const SIGNATURE_TTL_MS = 1000;
@@ -2239,20 +2256,30 @@
     const rawItems = Array.isArray(json?.data?.items) ? json.data.items : [];
     const items = rawItems.slice(0, 5).map((item) => {
       const type = String(item?.type || "");
+      const isForward = type === "DYNAMIC_TYPE_FORWARD";
       const dyn = item?.modules?.module_dynamic || {};
       const descText = String(dyn?.desc?.text || "");
       const origDyn = item?.orig?.modules?.module_dynamic || {};
+      const origAuthorMid = String(
+        item?.orig?.modules?.module_author?.mid || "",
+      );
+      const isSelfForward = Boolean(
+        isForward && origAuthorMid && origAuthorMid === cleanUid,
+      );
       const origDesc = String(origDyn?.desc?.text || "");
       const origOpusTitle = String(origDyn?.major?.opus?.title || "");
       const origOpusText = String(origDyn?.major?.opus?.summary?.text || "");
+      // 仅认定“转发他人动态且原动态挂载官抽组件”，绝不把用户自己发的原创/自转发抽奖动态计入
       const hasLotteryIcon = Boolean(
-        origDyn?.additional?.type === "ADDITIONAL_TYPE_LOTTERY" ||
-        dyn?.additional?.type === "ADDITIONAL_TYPE_LOTTERY",
+        isForward &&
+        !isSelfForward &&
+        origDyn?.additional?.type === "ADDITIONAL_TYPE_LOTTERY",
       );
       return {
         id: String(item?.id_str || ""),
         type,
-        isForward: type === "DYNAMIC_TYPE_FORWARD",
+        isForward,
+        isSelfForward,
         text: descText.slice(0, 180),
         origText: [origOpusTitle, origOpusText, origDesc]
           .filter(Boolean)
@@ -2363,6 +2390,7 @@
     allowedHost: "biliselection.nanorocky.top",
     authScheme: AUTH_SCHEME,
     supportsSignedInvoke: true,
+    capabilities: Object.freeze(Object.keys(HANDLERS)),
     invoke,
   });
 

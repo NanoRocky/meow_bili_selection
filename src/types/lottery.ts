@@ -151,6 +151,8 @@ export interface UserRecentDynamicItem {
   id: string;
   type: string;
   isForward: boolean;
+  /** 是否为转发本人自己发布的动态（不计入转发他人抽奖） */
+  isSelfForward?: boolean;
   text: string;
   origText: string;
   hasOfficialLottery: boolean;
@@ -271,12 +273,13 @@ export interface WinnerRecord {
   drawnAt: number;
 }
 
-/** 油猴脚本 v1.2 注入到 window 的唯一非对称签名调用入口 */
+/** 油猴安全桥接脚本注入到 window 的唯一非对称签名调用入口 */
 export interface MeowBiliBridge {
   version: string;
   allowedHost?: string;
   authScheme?: string;
   supportsSignedInvoke?: boolean;
+  capabilities?: readonly string[];
   invoke?: <T = unknown>(
     signedEnvelope: SignedBridgeEnvelope,
     callbacks?: {

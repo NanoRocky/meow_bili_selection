@@ -1,10 +1,10 @@
 <script setup lang="ts">
 /**
  * ============================================================================
- * 猫猫 B 站抽奖助手 · 主应用 (100% 纯静态零后端 · 非对称签名本机直连)
+ * 猫猫 B 站抽奖助手 · 主应用
  * ============================================================================
  * 【安全与功能架构】
- * - 生产域严格绑定 https://biliselection.nanorocky.top，前端与油猴插件 v1.2 采用
+ * - 生产域严格绑定 https://biliselection.nanorocky.top，前端与油猴插件采用
  *   ECDSA P-256 非对称验签 + 1 秒混淆时间戳 + 一次性 Nonce 防重放保护；
  * - 支持三种抽选模式：动态抽选 / 视频抽选（评论/弹幕/转发/点赞/关注/舰长/粉丝团）/ 全局抽选（舰长/粉丝团/粉丝）；
  * - 支持无感调用浏览器已登录 B 站 Cookie 开关或手动临时填写 Cookie，全部在本机直连执行；
@@ -91,6 +91,8 @@ import {
   collectVideoViaBridge,
   enrichCandidatesLocally,
   getBiliBridge,
+  getLatestBridgeLabel,
+  isBridgeUpdateAvailable,
   isBridgeV3Ready,
   syncMedalCacheIntoPayload,
 } from "./utils/api";
@@ -105,9 +107,17 @@ import UserAvatar from "./components/UserAvatar.vue";
 
 // ===== 主题、域授权与安全桥接状态 =====
 const currentYear = new Date().getFullYear();
+const PROJECT_REPO_URL = "https://github.com/NanoRocky/meow_bili_selection";
+const BRIDGE_GREASYFORK_URL = "https://greasyfork.org/zh-CN/scripts/611761";
+const BRIDGE_GITHUB_RAW_URL =
+  "https://github.com/NanoRocky/meow_bili_selection/raw/main/public/meow-bili-bridge.user.js";
+const BRIDGE_GITHUB_BLOB_URL =
+  "https://github.com/NanoRocky/meow_bili_selection/blob/main/public/meow-bili-bridge.user.js";
 const isDark = ref(false);
 const bridgeVersion = ref<string | null>(null);
 const bridgeV3Ready = ref(false);
+const bridgeUpdateAvailable = ref(false);
+const latestBridgeLabel = getLatestBridgeLabel();
 const currentOriginAllowed = ref(true);
 
 const applyTheme = () => {
@@ -128,6 +138,8 @@ const detectBridge = () => {
   const b = getBiliBridge();
   bridgeVersion.value = b ? b.version : null;
   bridgeV3Ready.value = isBridgeV3Ready(b);
+  bridgeUpdateAvailable.value =
+    bridgeV3Ready.value && isBridgeUpdateAvailable(b);
   if (typeof window !== "undefined") {
     currentOriginAllowed.value = isAllowedBridgeOrigin(window.location.origin);
   }
@@ -161,7 +173,7 @@ const verifyLocalAuth = async () => {
   if (!hasActiveCookie.value) return;
   if (!bridgeV3Ready.value) {
     authCheckError.value = bridgeVersion.value
-      ? `当前油猴脚本为旧版（v${bridgeVersion.value}），请先点击顶部升级至 v1.2`
+      ? `当前油猴脚本为旧版（v${bridgeVersion.value}），请先点击顶部升级至 ${latestBridgeLabel}`
       : "尚未检测到配套安全油猴桥接脚本，请先安装并刷新页面";
     return;
   }
@@ -440,7 +452,7 @@ const handleCancelCollect = () => {
 
 /**
  * 核心本机流程（兼容动态 / 视频 / 全局三种抽选模式）：
- * 1. 校验目标输入、Cookie 必填项与 v1.2 安全签名桥接脚本；
+ * 1. 校验目标输入、Cookie 必填项与安全签名桥接脚本；
  * 2. ignoreCache = false 时按需增量复用 1 小时缓存；ignoreCache = true（「重新载入」）忽略全部缓存重拉；
  * 3. 本机按参与要求 + 粉丝团等级求交集；
  * 4. 本机富化过滤字段（免去条件命中者跳过查询）+ 执行过滤与免去规则；
@@ -478,7 +490,7 @@ const handleStartCollect = async (ignoreCache = false) => {
     }
     if (!bridgeV3Ready.value) {
       errorBanner.value = bridgeVersion.value
-        ? `检测到旧版油猴桥接脚本（v${bridgeVersion.value}），请先点击顶部「升级安全桥接 v1.2」并刷新页面`
+        ? `检测到旧版油猴桥接脚本（v${bridgeVersion.value}），请先点击顶部「升级安全桥接 ${latestBridgeLabel}」并刷新页面`
         : "尚未检测到配套安全油猴桥接脚本，请先点击顶部「安装安全桥接」安装并刷新页面";
       return;
     }
@@ -536,7 +548,7 @@ const handleStartCollect = async (ignoreCache = false) => {
     }
     if (!bridgeV3Ready.value) {
       errorBanner.value = bridgeVersion.value
-        ? `检测到旧版油猴桥接脚本（v${bridgeVersion.value}），请先点击顶部「升级安全桥接 v1.2」并刷新页面`
+        ? `检测到旧版油猴桥接脚本（v${bridgeVersion.value}），请先点击顶部「升级安全桥接 ${latestBridgeLabel}」并刷新页面`
         : "尚未检测到配套安全油猴桥接脚本，请先点击顶部「安装安全桥接」安装并刷新页面";
       return;
     }
@@ -929,7 +941,7 @@ const handleSanitizeIntInput = (
           <!-- 油猴安全签名桥接状态胶囊 -->
           <a
             v-if="!bridgeVersion"
-            href="/meow-bili-bridge.user.js"
+            :href="BRIDGE_GREASYFORK_URL"
             target="_blank"
             rel="noopener noreferrer"
             class="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-2xl text-xs font-semibold bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-200/90 dark:border-amber-500/30 hover:brightness-95 transition-all"
@@ -940,14 +952,27 @@ const handleSanitizeIntInput = (
           </a>
           <a
             v-else-if="!bridgeV3Ready"
-            href="/meow-bili-bridge.user.js"
+            :href="BRIDGE_GREASYFORK_URL"
             target="_blank"
             rel="noopener noreferrer"
             class="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-2xl text-xs font-semibold bg-rose-50 dark:bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-200/90 dark:border-rose-500/30 hover:brightness-95 transition-all"
-            title="点击升级至 v1.2：启用非对称签名、灯牌与关注正负缓存及跨稿件共享"
+            :title="`点击升级至 ${latestBridgeLabel}：启用最新非对称签名与缓存优化`"
           >
             <Download class="w-3.5 h-3.5" />
-            <span>升级安全桥接 v1.2</span>
+            <span>升级安全桥接 {{ latestBridgeLabel }}</span>
+          </a>
+          <a
+            v-else-if="bridgeUpdateAvailable"
+            :href="BRIDGE_GREASYFORK_URL"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-2xl text-xs font-semibold bg-sky-50 dark:bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-200/80 dark:border-sky-500/30 hover:brightness-95 transition-all"
+            :title="`当前已安装 v${bridgeVersion}（可正常使用），点击可更新至 ${latestBridgeLabel}`"
+          >
+            <Plug class="w-3.5 h-3.5" />
+            <span
+              >桥接 v{{ bridgeVersion }} · 可更新 {{ latestBridgeLabel }}</span
+            >
           </a>
           <span
             v-else
@@ -2211,7 +2236,7 @@ const handleSanitizeIntInput = (
             </span>
           </div>
 
-          <!-- 未安装/需升级 v1.2 安全桥接的引导 -->
+          <!-- 未安装/需升级安全桥接的引导 -->
           <div
             v-if="!bridgeV3Ready"
             class="rounded-2xl p-3.5 bg-amber-50/90 dark:bg-amber-500/12 border border-amber-200/90 dark:border-amber-500/30 flex items-center justify-between gap-3 flex-wrap text-xs"
@@ -2223,21 +2248,84 @@ const handleSanitizeIntInput = (
               <span>
                 {{
                   bridgeVersion
-                    ? `当前油猴桥接脚本为旧版 v${bridgeVersion}，请升级至 v1.2 以启用最新签名校验与缓存优化~`
+                    ? `当前油猴桥接脚本为旧版 v${bridgeVersion}，请升级至 ${latestBridgeLabel} 以启用最新签名校验与缓存优化~`
                     : "首次使用请先安装配套安全油猴脚本（Tampermonkey / ScriptCat），安装并刷新后即可直连 B 站~"
                 }}
               </span>
             </div>
+            <div class="flex items-center gap-2 flex-wrap shrink-0">
+              <a
+                :href="BRIDGE_GREASYFORK_URL"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-[11px] font-bold bg-amber-500 text-white hover:brightness-105 transition-all"
+                title="前往 GreasyFork 脚本页安装（支持自动更新与版本记录）"
+              >
+                <Download class="w-3.5 h-3.5" />
+                <span>{{
+                  bridgeVersion
+                    ? `立即升级至 ${latestBridgeLabel}`
+                    : `GreasyFork 一键安装 ${latestBridgeLabel}`
+                }}</span>
+              </a>
+              <a
+                :href="BRIDGE_GITHUB_RAW_URL"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-bold bg-white/90 dark:bg-[#1a2439] text-amber-800 dark:text-amber-200 border border-amber-300/80 dark:border-amber-500/40 hover:border-amber-500 transition-all"
+                title="经 GitHub Raw 源一键触发油猴安装 / 更新"
+              >
+                <Download class="w-3.5 h-3.5" />
+                <span>GitHub 安装源</span>
+              </a>
+              <a
+                :href="BRIDGE_GITHUB_BLOB_URL"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:underline"
+                title="在 GitHub 上审阅完整脚本源码"
+              >
+                <span>查看源码</span>
+                <ExternalLink class="w-3 h-3" />
+              </a>
+            </div>
+          </div>
+
+          <!-- 已就绪时的备用安装源与源码审阅入口 -->
+          <div
+            v-else
+            class="flex items-center justify-end gap-3 flex-wrap text-[11px] text-slate-400 dark:text-slate-500"
+          >
+            <span>
+              安全桥接 v{{ bridgeVersion }} 已就绪{{
+                bridgeUpdateAvailable ? `（可更新至 ${latestBridgeLabel}）` : ""
+              }}
+            </span>
             <a
-              href="/meow-bili-bridge.user.js"
+              :href="BRIDGE_GREASYFORK_URL"
               target="_blank"
               rel="noopener noreferrer"
-              class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-[11px] font-bold bg-amber-500 text-white hover:brightness-105 transition-all shrink-0"
+              class="text-emerald-600 dark:text-emerald-400 hover:underline inline-flex items-center gap-1"
             >
-              <Download class="w-3.5 h-3.5" />
-              <span>{{
-                bridgeVersion ? "立即升级至 v1.2" : "一键安装安全桥接 v1.2"
-              }}</span>
+              <span>GreasyFork</span>
+              <ExternalLink class="w-3 h-3" />
+            </a>
+            <a
+              :href="BRIDGE_GITHUB_RAW_URL"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="text-[#4f8ff7] hover:underline inline-flex items-center gap-1"
+            >
+              <span>GitHub 安装源</span>
+            </a>
+            <a
+              :href="BRIDGE_GITHUB_BLOB_URL"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="text-slate-500 dark:text-slate-400 hover:text-[#4f8ff7] hover:underline inline-flex items-center gap-1"
+            >
+              <span>GitHub 源码</span>
+              <ExternalLink class="w-3 h-3" />
             </a>
           </div>
 
@@ -2655,6 +2743,14 @@ const handleSanitizeIntInput = (
         target="_blank"
         rel="noopener noreferrer"
         >萌ICP备20257739号</a
+      >
+      <span> · </span>
+      <a
+        :href="PROJECT_REPO_URL"
+        target="_blank"
+        rel="noopener noreferrer"
+        title="本项目遵循 GNU AGPL-3.0-only 开源协议，点击获取完整对应源码"
+        >AGPL-3.0 开源</a
       >
     </footer>
   </div>

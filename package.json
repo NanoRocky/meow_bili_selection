@@ -4,7 +4,16 @@
   "description": "猫猫 B 站动态抽奖助手 · 高颜值本地过滤与趣味动画抽奖前端",
   "type": "module",
   "private": true,
-  "license": "UNLICENSED",
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NanoRocky/meow_bili_selection.git"
+  },
+  "homepage": "https://biliselection.nanorocky.top",
+  "bugs": {
+    "url": "https://github.com/NanoRocky/meow_bili_selection/issues"
+  },
+  "author": "NanoRocky",
   "engines": {
     "node": ">=26.13.1",
     "pnpm": ">=12.29.0"

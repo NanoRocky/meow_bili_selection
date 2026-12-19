@@ -155,9 +155,9 @@ export function computeWinnerCount(
 const LOTTERY_KEYWORDS_RE =
   /抽奖|互动抽奖|转发抽奖|关注.*转发|转发.*关注|抽[一二三四五六七八九十\d]+[位名个人份套]|送出|福利|欧皇|中奖|开奖|拉低中奖率|分母|重在参与|转抽|抽个|蹭欧气|许愿/i;
 
-/** 判断单条动态是否为“转发抽奖动态” */
+/** 判断单条动态是否为“转发他人抽奖动态”（用户自己原创发的抽奖动态，以及转发自己发的动态均直接排除） */
 export function isLotteryRepostDynamic(item: UserRecentDynamicItem): boolean {
-  if (!item.isForward) return false;
+  if (!item.isForward || item.isSelfForward) return false;
   if (item.hasOfficialLottery) return true;
   const combined = `${item.text} ${item.origText}`;
   return LOTTERY_KEYWORDS_RE.test(combined);
