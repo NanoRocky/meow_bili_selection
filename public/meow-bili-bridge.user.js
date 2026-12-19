@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         猫猫小破站抽选助手 · 安全签名桥接脚本
 // @namespace    https://biliselection.nanorocky.top/
-// @version      1.4
+// @version      1.5
 // @description  严格绑定 biliselection.nanorocky.top，采用 ECDSA P-256 非对称验签 + 1 秒混淆时间戳 + 一次性 Nonce 防重放保护；全量直连 B 站接口（支持动态 / 视频 / 全局抽选与无感浏览器登录态），零后端、Cookie 永不外传
 // @author       NanoRocky
 // @license      AGPL-3.0-only
@@ -596,8 +596,25 @@
           useGuestBuvid: false,
         },
       );
-      if (res?.code !== 0) return null;
-      const roomId = Number(res?.data?.roomid || 0);
+      if (res?.code === 0) {
+        const roomId = Number(res?.data?.roomid || 0);
+        if (Number.isFinite(roomId) && roomId > 0) return roomId;
+      }
+    } catch {
+      // 尝试兜底接口
+    }
+    try {
+      const fallback = await gmGetJson(
+        `https://api.live.bilibili.com/live_user/v1/Master/info?uid=${encodeURIComponent(upMid)}`,
+        {
+          auth: { mode: "guest" },
+          referer: `https://space.bilibili.com/${upMid}/`,
+          origin: "https://live.bilibili.com",
+          useGuestBuvid: false,
+        },
+      );
+      if (fallback?.code !== 0) return null;
+      const roomId = Number(fallback?.data?.room_id || 0);
       return Number.isFinite(roomId) && roomId > 0 ? roomId : null;
     } catch {
       return null;
@@ -614,9 +631,15 @@
     };
   }
 
-  function extractMedalLighted(obj, guardLevel) {
+  function extractMedalLighted(obj, guardLevel, extraObj) {
     if (Number(guardLevel || 0) > 0) return true;
-    const raw = obj?.is_lighted ?? obj?.is_light ?? obj?.medal_status;
+    const raw =
+      obj?.is_lighted ??
+      obj?.is_light ??
+      obj?.uinfo_medal?.is_light ??
+      extraObj?.is_light ??
+      extraObj?.is_lighted ??
+      obj?.medal_status;
     if (raw === undefined || raw === null) return undefined;
     return raw === true || Number(raw) === 1;
   }
@@ -670,8 +693,13 @@
         const uid = String(member.mid || "");
         if (!uid || userMap.has(uid)) continue;
         const levelVal = Number(member?.level_info?.current_level ?? -1);
-        const fansDetail = member?.fans_detail || {};
-        const isTargetMedal = String(fansDetail.uid || "") === upMid;
+        const fansDetail = member?.fans_detail || null;
+        // B 站评论接口的 fans_detail 仅返回本评论区 UP 主的粉丝牌（其 uid 字段为评论者自身 UID，而非 UP 主 UID）
+        const isTargetMedal = Boolean(
+          fansDetail &&
+          Number(fansDetail.level || 0) > 0 &&
+          Number(fansDetail.medal_id || 0) > 0,
+        );
         const ctime = Number(reply?.ctime || 0);
         userMap.set(uid, {
           uid,
@@ -683,10 +711,9 @@
               medalLevel: Number(fansDetail.level || 0),
               medalName: String(fansDetail.medal_name || ""),
               guardLevel: Number(fansDetail.guard_level || 0),
-              medalLighted: extractMedalLighted(
-                fansDetail,
-                fansDetail.guard_level,
-              ),
+              ...(Number(fansDetail.guard_level || 0) > 0
+                ? { medalLighted: true }
+                : {}),
             }
             : {}),
           commentText: String(reply?.content?.message || "")
@@ -760,7 +787,9 @@
       for (const it of items) {
         const uid = String(it?.mid || "");
         if (!uid) continue;
-        const action = String(it?.action || "").toUpperCase();
+        // B 站 detail/reaction 接口返回的 action 为中文「赞了」/「转发了」，desc 为共同关注等附注
+        const rawAction = String(it?.action || "");
+        const action = rawAction.toUpperCase();
         const desc = String(it?.desc || "");
         const user = {
           uid,
@@ -768,10 +797,14 @@
           avatar: normalizeAvatarUrl(it?.face),
         };
         const isForward =
+          rawAction.includes("转发") ||
           action.includes("FORWARD") ||
           action.includes("REPOST") ||
           desc.includes("转发");
-        const isLike = action.includes("LIKE") || desc.includes("赞");
+        const isLike =
+          rawAction.includes("赞") ||
+          action.includes("LIKE") ||
+          desc.includes("赞");
         if (needReposts && isForward && !repostsMap.has(uid)) {
           repostsMap.set(uid, user);
         }
@@ -796,7 +829,11 @@
       await sleepWithJitter(270);
     }
 
-    if (needReposts && repostsMap.size === 0 && (forwardHint || 0) > 0) {
+    if (
+      needReposts &&
+      (forwardHint || 0) > 0 &&
+      repostsMap.size < (forwardHint || 0)
+    ) {
       let fOffset = "";
       let fPage = 0;
       while (fPage < MAX_PAGES_PER_DIM) {
@@ -958,6 +995,7 @@
     let warning;
     const maxClubPages = 40;
 
+    let minRankLevel = Infinity;
     while (page <= maxClubPages) {
       assertNotAborted();
       const query = new URLSearchParams({
@@ -986,16 +1024,19 @@
       for (const it of items) {
         const uid = String(it?.uid || "");
         if (!uid || userMap.has(uid)) continue;
-        // 无论灯牌是否熄灭均纳入采集，并保留 medalLighted 供前端按选项筛选
+        // getFansMembersRank 为 UP 主当前点亮中的活跃粉丝团榜单，点亮字段位于 uinfo_medal.is_light
         const guardLv = Number(it?.guard_level || 0);
+        const lv = Number(it?.level || 0);
+        if (lv > 0 && lv < minRankLevel) minRankLevel = lv;
+        const litVal = extractMedalLighted(it, guardLv, it?.uinfo_medal);
         userMap.set(uid, {
           uid,
           uname: String(it?.name || `UID_${uid}`),
           avatar: normalizeAvatarUrl(it?.face),
-          medalLevel: Number(it?.level || 0) || undefined,
+          medalLevel: lv || undefined,
           medalName: String(it?.medal_name || "") || undefined,
           guardLevel: guardLv,
-          medalLighted: extractMedalLighted(it, guardLv),
+          medalLighted: litVal !== undefined ? litVal : true,
         });
       }
       onProgress?.({
@@ -1013,6 +1054,9 @@
       page += 1;
       await sleepWithJitter(230);
     }
+
+    const rankFetchedCount = userMap.size;
+    const rankTruncated = totalReported > rankFetchedCount;
 
     // 仅针对未出现在活跃榜且本地未缓存过灯牌结论的候选人补查勋章墙（避免重复请求）
     const extraCandidates = Array.isArray(candidateUids)
@@ -1046,7 +1090,14 @@
               const guardLv = Number(info.guard_level || 0);
               const medalLv = Number(info.level || 0);
               const medalName = String(info.medal_name || "");
-              const medalLighted = Boolean(extractMedalLighted(info, guardLv));
+              // B 站 MedalWall 对已熄灭灯牌也会固定返回 uinfo_medal.is_light=1；
+              // 由于该用户不在活跃点亮榜 getFansMembersRank 中，非大航海成员若榜单未截断或等级高于榜尾即可确认为已熄灭
+              const medalLighted =
+                guardLv > 0
+                  ? true
+                  : !rankTruncated || medalLv > minRankLevel
+                    ? false
+                    : false;
               userMap.set(uid, {
                 uid,
                 uname: String(wallData.name || `UID_${uid}`),
@@ -1091,11 +1142,11 @@
       }
     }
 
-    if (totalReported > userMap.size) {
+    if (rankTruncated) {
       truncated = true;
       warning =
         warning ||
-        `粉丝团总成员 ${totalReported} 人，受 B 站榜单分页深度限制已拉取前 ${userMap.size} 人（互动候选人已自动补查勋章墙，包含已熄灭灯牌）。`;
+        `粉丝团活跃成员 ${totalReported} 人，受 B 站榜单分页深度限制已拉取前 ${rankFetchedCount} 人（互动候选人已自动补查勋章墙，包含已熄灭灯牌）。`;
     }
 
     return {
@@ -1243,6 +1294,7 @@
           .length <= LOCAL_SELF_RELATION_VERIFY_CAP
       ) {
         truncated = false;
+        warning = undefined;
       }
     } else if (isCookieOwnerUp && truncated && candidateUids.length === 0) {
       warning =
@@ -1676,13 +1728,19 @@
 
       for (const rec of batches) {
         const it = rec?.item || {};
+        // B 站 msgfeed/like 视频卡片的 type 为 "video"、business 为 "视频"；
+        // 必须先过滤掉同视频下的评论/弹幕点赞卡片（type 为 "reply"/"danmu"），避免误匹配！
+        const isVideoBusiness =
+          String(it.type || "") === "video" ||
+          String(it.business || "") === "视频" ||
+          String(it.business || "") === "archive";
         const isSameArchive =
-          (String(it.business || "") === "archive" &&
-            String(it.item_id || "") === String(aid)) ||
-          (bvid &&
-            String(it.uri || "")
-              .toLowerCase()
-              .includes(bvid.toLowerCase()));
+          isVideoBusiness &&
+          (String(it.item_id || "") === String(aid) ||
+            (bvid &&
+              String(it.uri || "")
+                .toLowerCase()
+                .includes(bvid.toLowerCase())));
         if (!isSameArchive) continue;
 
         matchedCardId = String(rec?.id || "");
@@ -1744,7 +1802,7 @@
           message: `正在拉取视频「收到的赞」详情（第 ${pn} 页，已获取 ${userMap.size} 人）`,
           current: userMap.size,
         });
-        if (items.length < 20) break;
+        if (env?.data?.page?.is_end || items.length === 0) break;
         const tail = items[items.length - 1];
         lastMid = String(tail?.user?.mid || tail?.mid || "");
         pn += 1;
@@ -2298,6 +2356,7 @@
     if (!/^\d+$/.test(cleanUid) || !/^\d+$/.test(cleanUp)) {
       return { status: "unknown" };
     }
+    let seenCount = 0;
     for (let pn = 1; pn <= 5; pn++) {
       const json = await gmGetJson(
         `https://api.bilibili.com/x/relation/followings?vmid=${cleanUid}&pn=${pn}&ps=50&order=desc`,
@@ -2309,10 +2368,16 @@
       if (json?.code === 22115) return { status: "private" };
       if (json?.code !== 0) return { status: "unknown" };
       const list = Array.isArray(json?.data?.list) ? json.data.list : [];
+      const totalFollowings = Number(json?.data?.total || 0);
       if (list.some((u) => String(u?.mid) === cleanUp)) {
         return { status: "followed" };
       }
-      if (list.length < 50) return { status: "not_followed" };
+      seenCount += list.length;
+      if (list.length < 50) {
+        return totalFollowings === 0 || seenCount >= totalFollowings
+          ? { status: "not_followed" }
+          : { status: "unknown" };
+      }
     }
     return { status: "unknown" };
   }
@@ -2348,7 +2413,9 @@
         hasMedal: true,
         medalLevel: Number(info.level || 0),
         medalName: String(info.medal_name || ""),
-        medalLighted: Boolean(extractMedalLighted(info, guardLv)),
+        medalLighted: Boolean(
+          extractMedalLighted(info, guardLv, matched?.uinfo_medal),
+        ),
         guardLevel: guardLv,
       };
     }

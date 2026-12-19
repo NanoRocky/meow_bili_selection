@@ -361,6 +361,15 @@ export async function syncMedalCacheIntoPayload(params: {
           targetUpMid: upMid,
           auth,
         });
+        // B 站 MedalWall 对已熄灭灯牌也会返回 is_light=1；
+        // 若用户未出现在活跃点亮榜 fansClub 中且非大航海，则可判定为已熄灭状态
+        const resolvedLighted =
+          res.guardLevel > 0
+            ? true
+            : payload.dimensions.fansClub &&
+                !payload.dimensions.fansClub.truncated
+              ? false
+              : false;
         await saveCachedUserMedal({
           key: `${upMid}:${uid}`,
           upMid,
@@ -368,7 +377,7 @@ export async function syncMedalCacheIntoPayload(params: {
           hasMedal: res.hasMedal,
           medalLevel: res.medalLevel,
           medalName: res.medalName,
-          medalLighted: res.medalLighted,
+          medalLighted: res.hasMedal ? resolvedLighted : false,
           guardLevel: res.guardLevel,
           fetchedAt: Date.now(),
         });
@@ -381,7 +390,7 @@ export async function syncMedalCacheIntoPayload(params: {
             medalLevel: Math.max(prev?.medalLevel ?? 0, res.medalLevel),
             medalName: res.medalName || prev?.medalName,
             medalLighted: Boolean(
-              prev?.medalLighted || res.medalLighted || res.guardLevel > 0,
+              prev?.medalLighted || resolvedLighted || res.guardLevel > 0,
             ),
             guardLevel: Math.max(prev?.guardLevel ?? 0, res.guardLevel),
           });

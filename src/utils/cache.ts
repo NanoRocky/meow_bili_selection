@@ -26,7 +26,7 @@ import type {
 export const CACHE_TTL_MS = 60 * 60 * 1000; // 严格 1 小时有效期
 
 const DB_NAME = "meow_bili_selection_cache_v1";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_DYNAMICS = "dynamics";
 const STORE_UP_POOLS = "upPools";
 const STORE_USER_MEDALS = "userMedals";
@@ -62,7 +62,7 @@ function openCacheDb(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
+    req.onupgradeneeded = (ev) => {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_DYNAMICS)) {
         db.createObjectStore(STORE_DYNAMICS, { keyPath: "opusId" });
@@ -81,6 +81,19 @@ function openCacheDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_USER_DYNAMICS)) {
         db.createObjectStore(STORE_USER_DYNAMICS, { keyPath: "uid" });
+      }
+      // v3 升级：自动清理旧版因接口解析缺陷可能写入的空点赞/转发/灯牌缓存
+      if (ev.oldVersion > 0 && ev.oldVersion < 3 && req.transaction) {
+        for (const s of [
+          STORE_DYNAMICS,
+          STORE_UP_POOLS,
+          STORE_USER_MEDALS,
+          STORE_USER_RELATIONS,
+        ]) {
+          if (db.objectStoreNames.contains(s)) {
+            req.transaction.objectStore(s).clear();
+          }
+        }
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -308,6 +321,14 @@ export async function mergeCachedDynamic(
             (u.medalLevel ?? 0) > 0 ||
             (u.guardLevel ?? 0) > 0;
           if (!hasClub) continue;
+          // 评论区 fans_detail 不包含灯牌点亮状态：非大航海且 medalLighted 未知时，不提前写死为 false
+          if (
+            dim === "comments" &&
+            (u.guardLevel ?? 0) === 0 &&
+            u.medalLighted === undefined
+          ) {
+            continue;
+          }
           const prev = medalMap.get(u.uid);
           const guardLevel = Math.max(prev?.guardLevel ?? 0, u.guardLevel ?? 0);
           const medalLevel = Math.max(prev?.medalLevel ?? 0, u.medalLevel ?? 0);
