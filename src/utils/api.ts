@@ -747,7 +747,7 @@ export async function syncMedalCacheIntoPayload(params: {
     auth.mode !== "guest" &&
     isBridgeV3Ready(bridge)
   ) {
-    const batch = uncachedUids.slice(0, 500);
+    const batch = uncachedUids;
     let checked = 0;
     for (const uid of batch) {
       if (signal?.aborted) throw createFrontendAbortError();
