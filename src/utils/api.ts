@@ -137,6 +137,17 @@ export async function checkLocalBiliAuth(
   return await invokeSignedBridge<BiliAuthStatus>("checkAuthStatus", { auth });
 }
 
+/** 检测已安装桥接是否支持 UP 主本人 20 人/批关注快速通道 (v1.8+) */
+export function supportsFastFollowerBatch(
+  bridge: MeowBiliBridge | null,
+): boolean {
+  return Boolean(
+    isBridgeV3Ready(bridge) &&
+    Array.isArray(bridge?.capabilities) &&
+    bridge!.capabilities!.includes("verifyFollowersBatch"),
+  );
+}
+
 /** 模式 1：动态抽选采集 */
 export async function collectDynamicViaBridge(params: {
   opusId: string;
@@ -145,6 +156,7 @@ export async function collectDynamicViaBridge(params: {
   knownCandidateUids?: string[];
   cachedMedalUids?: string[];
   cachedRelationUids?: string[];
+  fastFollowerCheck?: boolean;
   onProgress?: (ev: CollectProgressEvent) => void;
   signal?: AbortSignal;
 }): Promise<CollectResponsePayload> {
@@ -157,6 +169,7 @@ export async function collectDynamicViaBridge(params: {
       knownCandidateUids: params.knownCandidateUids ?? [],
       cachedMedalUids: params.cachedMedalUids ?? [],
       cachedRelationUids: params.cachedRelationUids ?? [],
+      fastFollowerCheck: Boolean(params.fastFollowerCheck),
     },
     {
       onProgress: params.onProgress,
@@ -175,6 +188,7 @@ export async function collectVideoViaBridge(params: {
   knownCandidateUids?: string[];
   cachedMedalUids?: string[];
   cachedRelationUids?: string[];
+  fastFollowerCheck?: boolean;
   onProgress?: (ev: CollectProgressEvent) => void;
   signal?: AbortSignal;
 }): Promise<CollectResponsePayload> {
@@ -189,6 +203,7 @@ export async function collectVideoViaBridge(params: {
       knownCandidateUids: params.knownCandidateUids ?? [],
       cachedMedalUids: params.cachedMedalUids ?? [],
       cachedRelationUids: params.cachedRelationUids ?? [],
+      fastFollowerCheck: Boolean(params.fastFollowerCheck),
     },
     {
       onProgress: params.onProgress,
@@ -201,8 +216,10 @@ export async function collectVideoViaBridge(params: {
 export async function collectGlobalViaBridge(params: {
   dimensions: FetchDimension[];
   auth: LocalAuthConfig;
+  knownCandidateUids?: string[];
   cachedMedalUids?: string[];
   cachedRelationUids?: string[];
+  fastFollowerCheck?: boolean;
   onProgress?: (ev: CollectProgressEvent) => void;
   signal?: AbortSignal;
 }): Promise<CollectResponsePayload> {
@@ -211,14 +228,160 @@ export async function collectGlobalViaBridge(params: {
     {
       dimensions: params.dimensions,
       auth: params.auth,
+      knownCandidateUids: params.knownCandidateUids ?? [],
       cachedMedalUids: params.cachedMedalUids ?? [],
       cachedRelationUids: params.cachedRelationUids ?? [],
+      fastFollowerCheck: Boolean(params.fastFollowerCheck),
     },
     {
       onProgress: params.onProgress,
       isAborted: () => Boolean(params.signal?.aborted),
     },
   );
+}
+
+/**
+ * UP 主本人快速通道增量补验：
+ * 当本次复用了旧缓存但新增了互动/身份候选人时，仅对尚未缓存关注结论的新增 UID
+ * 按 20 人/批调用 verifyFollowersBatch，并写入本地 1 小时 userRelations 缓存。
+ */
+export async function syncOwnerFollowersFastIntoPayload(params: {
+  payload: CollectResponsePayload;
+  candidateUids: string[];
+  auth: LocalAuthConfig;
+  ignoreCache?: boolean;
+  onProgress?: (ev: CollectProgressEvent) => void;
+  signal?: AbortSignal;
+}): Promise<{ usedRelationCache: boolean; fetchedCount: number }> {
+  const {
+    payload,
+    candidateUids,
+    auth,
+    ignoreCache = false,
+    onProgress,
+    signal,
+  } = params;
+  const upMid = String(payload.detail.upMid || "").trim();
+  if (!upMid || !payload.detail.isCookieOwnerUp || candidateUids.length === 0) {
+    return { usedRelationCache: false, fetchedCount: 0 };
+  }
+
+  const existingFollowers = payload.dimensions.followers?.users ?? [];
+  const followerMap = new Map<string, BiliUserItem>(
+    existingFollowers.map((u) => [u.uid, u]),
+  );
+
+  const uniqueCandidates = Array.from(
+    new Set(
+      candidateUids.filter((uid) => uid && uid !== upMid && /^\d+$/.test(uid)),
+    ),
+  );
+  const cachedMap = ignoreCache
+    ? new Map()
+    : await getCachedUserRelationsMap(upMid, uniqueCandidates);
+
+  let usedRelationCache = false;
+  const uncachedUids: string[] = [];
+
+  for (const uid of uniqueCandidates) {
+    const hit = cachedMap.get(uid);
+    if (hit) {
+      usedRelationCache = true;
+      if (hit.followed) {
+        const prev = followerMap.get(uid);
+        if (!prev) {
+          followerMap.set(uid, {
+            uid,
+            uname: `UID_${uid}`,
+            avatar: "",
+            ...(hit.followTime ? { actionTime: hit.followTime } : {}),
+          });
+        } else if (!prev.actionTime && hit.followTime) {
+          followerMap.set(uid, { ...prev, actionTime: hit.followTime });
+        }
+      }
+      continue;
+    }
+    // 已在 followers 名单中且带有关注时间戳则无需重复查
+    const inFollowers = followerMap.get(uid);
+    if (inFollowers && inFollowers.actionTime) {
+      continue;
+    }
+    uncachedUids.push(uid);
+  }
+
+  let fetchedCount = 0;
+  const bridge = getBiliBridge();
+  if (
+    uncachedUids.length > 0 &&
+    auth.mode !== "guest" &&
+    supportsFastFollowerBatch(bridge)
+  ) {
+    const res = await invokeSignedBridge<{
+      checkedRelations: Array<{
+        uid: string;
+        followed: boolean;
+        followTime?: number;
+      }>;
+      truncated?: boolean;
+      warning?: string;
+    }>(
+      "verifyFollowersBatch",
+      {
+        targetUpMid: upMid,
+        candidateUids: uncachedUids,
+        cachedRelationUids: [],
+        auth,
+      },
+      {
+        onProgress,
+        isAborted: () => Boolean(signal?.aborted),
+      },
+    );
+    const now = Date.now();
+    const records = Array.isArray(res?.checkedRelations)
+      ? res.checkedRelations
+      : [];
+    fetchedCount = records.length;
+    for (const rel of records) {
+      await saveCachedUserRelation({
+        key: `${upMid}:${rel.uid}`,
+        upMid,
+        uid: rel.uid,
+        followed: rel.followed,
+        ...(rel.followTime ? { followTime: rel.followTime } : {}),
+        fetchedAt: now,
+      });
+      if (rel.followed) {
+        const prev = followerMap.get(rel.uid);
+        followerMap.set(rel.uid, {
+          uid: rel.uid,
+          uname: prev?.uname || `UID_${rel.uid}`,
+          avatar: prev?.avatar || "",
+          ...(rel.followTime
+            ? { actionTime: rel.followTime }
+            : prev?.actionTime
+              ? { actionTime: prev.actionTime }
+              : {}),
+        });
+      }
+    }
+  }
+
+  if (payload.dimensions.followers) {
+    payload.dimensions.followers = {
+      ...payload.dimensions.followers,
+      users: Array.from(followerMap.values()),
+    };
+  } else if (followerMap.size > 0) {
+    payload.dimensions.followers = {
+      users: Array.from(followerMap.values()),
+      fetchedAt: Date.now(),
+      truncated: false,
+    };
+  }
+
+  return { usedRelationCache, fetchedCount };
 }
 
 /** 非本人 UP 场景下补充核验候选人公开关注列表（带 1 小时正负结果与关注时间缓存） */

@@ -47,6 +47,8 @@ import {
   Globe,
   FileText,
   UserCheck,
+  Settings2,
+  Zap,
 } from "@lucide/vue";
 import type {
   BiliAuthStatus,
@@ -97,6 +99,7 @@ import {
   isBridgeUpdateAvailable,
   isBridgeV3Ready,
   syncMedalCacheIntoPayload,
+  syncOwnerFollowersFastIntoPayload,
 } from "./utils/api";
 import {
   BRIDGE_AUTH_SCHEME,
@@ -361,6 +364,26 @@ const allNeededDims = computed(() =>
   getAllNeededDimensions(requirements.value, filters.value, sourceMode.value),
 );
 
+// ===== 第 6 步：高级设置（关注状态快速校验通道） =====
+const fastFollowerCheck = ref(true);
+
+/** 是否已经需要完整遍历粉丝列表（例如全局纯抽粉丝列表，或动态/视频仅单选关注 UP 主） */
+const needsFullFollowersScan = computed(() => {
+  const dims = requiredDims.value;
+  return dims.length === 1 && dims[0] === "followers";
+});
+
+// 需要完整拉取粉丝列表时，自动关闭并置灰快速通道
+watch(
+  needsFullFollowersScan,
+  (forcedFull) => {
+    if (forcedFull) {
+      fastFollowerCheck.value = false;
+    }
+  },
+  { immediate: true },
+);
+
 const missingDimsHint = computed<FetchDimension[]>(() => {
   return findMissingDimensions(cachedPreview.value, allNeededDims.value);
 });
@@ -433,9 +456,23 @@ interface OwnerMismatchPrompt {
   loginUname: string;
   isLoggedIn: boolean;
   ignoreCache: boolean;
+  targetDetail: DynamicMeta | null;
+}
+
+interface FastChannelModalState {
+  kind: "error_not_owner" | "suggest_enable";
+  targetLabel: string;
+  targetUpMid: string;
+  targetUpName: string;
+  loginUid: string;
+  loginUname: string;
+  isLoggedIn: boolean;
+  ignoreCache: boolean;
+  targetDetail: DynamicMeta | null;
 }
 
 const ownerMismatchPrompt = ref<OwnerMismatchPrompt | null>(null);
+const fastChannelModal = ref<FastChannelModalState | null>(null);
 
 const handleCancelOwnerMismatch = () => {
   ownerMismatchPrompt.value = null;
@@ -445,7 +482,51 @@ const handleConfirmOwnerMismatch = () => {
   const prompt = ownerMismatchPrompt.value;
   if (!prompt) return;
   ownerMismatchPrompt.value = null;
-  void handleStartCollect(prompt.ignoreCache, true);
+  void handleStartCollect(prompt.ignoreCache, {
+    skipOwnerConfirm: true,
+    precheckedDetail: prompt.targetDetail,
+  });
+};
+
+const handleCloseFastChannelModal = () => {
+  fastChannelModal.value = null;
+};
+
+const handleDisableFastChannelAndContinue = () => {
+  const modal = fastChannelModal.value;
+  if (!modal) return;
+  fastChannelModal.value = null;
+  fastFollowerCheck.value = false;
+  void handleStartCollect(modal.ignoreCache, {
+    skipOwnerConfirm: true,
+    skipFastChannelSuggest: true,
+    precheckedDetail: modal.targetDetail,
+  });
+};
+
+const handleEnableFastChannelAndContinue = () => {
+  const modal = fastChannelModal.value;
+  if (!modal) return;
+  fastChannelModal.value = null;
+  if (!needsFullFollowersScan.value) {
+    fastFollowerCheck.value = true;
+  }
+  void handleStartCollect(modal.ignoreCache, {
+    skipOwnerConfirm: true,
+    skipFastChannelSuggest: true,
+    precheckedDetail: modal.targetDetail,
+  });
+};
+
+const handleKeepLegacyFollowersAndContinue = () => {
+  const modal = fastChannelModal.value;
+  if (!modal) return;
+  fastChannelModal.value = null;
+  void handleStartCollect(modal.ignoreCache, {
+    skipOwnerConfirm: true,
+    skipFastChannelSuggest: true,
+    precheckedDetail: modal.targetDetail,
+  });
 };
 
 // 过滤审核弹窗状态
@@ -494,10 +575,17 @@ const handleCancelCollect = () => {
  */
 const handleStartCollect = async (
   ignoreCache = false,
-  skipOwnerConfirm = false,
+  options?: {
+    skipOwnerConfirm?: boolean;
+    skipFastChannelSuggest?: boolean;
+    precheckedDetail?: DynamicMeta | null;
+  },
 ) => {
+  const skipOwnerConfirm = Boolean(options?.skipOwnerConfirm);
+  const skipFastChannelSuggest = Boolean(options?.skipFastChannelSuggest);
   errorBanner.value = "";
   ownerMismatchPrompt.value = null;
+  fastChannelModal.value = null;
   const mode = sourceMode.value;
   let cacheKey = currentTargetCacheKey.value;
 
@@ -606,112 +694,164 @@ const handleStartCollect = async (
   activeAbortController = new AbortController();
 
   try {
-    // 发起正常规则拉取前：无论哪个源，先核验目标内容是否属于当前登录 B 站 ID 本人，否则弹窗提醒「取消 / 继续」
-    if (!skipOwnerConfirm) {
-      let currentLogin: BiliAuthStatus | null = authStatus.value;
-      if (
-        hasActiveCookie.value &&
-        bridgeV3Ready.value &&
-        currentOriginAllowed.value &&
-        (!currentLogin || !currentLogin.isLogin || !currentLogin.uid)
-      ) {
-        try {
-          currentLogin = await checkLocalBiliAuth(activeAuth.value);
-          authStatus.value = currentLogin;
-        } catch {
-          currentLogin = null;
-        }
-      } else if (!hasActiveCookie.value) {
+    // 1. 获取当前登录账号与目标内容作者归属（优先复用预检或缓存，绝不重复发预检请求）
+    let currentLogin: BiliAuthStatus | null = authStatus.value;
+    if (
+      hasActiveCookie.value &&
+      bridgeV3Ready.value &&
+      currentOriginAllowed.value &&
+      (!currentLogin || !currentLogin.isLogin || !currentLogin.uid)
+    ) {
+      try {
+        currentLogin = await checkLocalBiliAuth(activeAuth.value);
+        authStatus.value = currentLogin;
+      } catch {
         currentLogin = null;
       }
+    } else if (!hasActiveCookie.value) {
+      currentLogin = null;
+    }
 
-      if (activeAbortController.signal.aborted) {
-        return;
+    if (activeAbortController.signal.aborted) {
+      return;
+    }
+
+    let targetDetail: DynamicMeta | null =
+      options?.precheckedDetail ??
+      (!ignoreCache && existingCache?.detail?.upMid
+        ? existingCache.detail
+        : null);
+
+    if (!targetDetail) {
+      if (mode === "dynamic") {
+        const preview = await collectDynamicViaBridge({
+          opusId: parsedOpusId.value!,
+          dimensions: [],
+          auth: activeAuth.value,
+          signal: activeAbortController.signal,
+          onProgress: (ev) => {
+            progressInfo.value = ev;
+          },
+        });
+        targetDetail = preview.detail;
+      } else if (mode === "video") {
+        const preview = await collectVideoViaBridge({
+          bvid: parsedVideo.value?.bvid,
+          aid: parsedVideo.value?.aid,
+          dimensions: [],
+          auth: activeAuth.value,
+          signal: activeAbortController.signal,
+          onProgress: (ev) => {
+            progressInfo.value = ev;
+          },
+        });
+        targetDetail = preview.detail;
+      } else if (currentLogin?.isLogin && currentLogin.uid) {
+        targetDetail = {
+          sourceType: "global",
+          targetKey: `global:${currentLogin.uid}`,
+          opusId: `global:${currentLogin.uid}`,
+          upMid: currentLogin.uid,
+          upName: currentLogin.uname || `UID_${currentLogin.uid}`,
+          upAvatar: currentLogin.face || "",
+          roomId: null,
+          commentOid: "",
+          commentType: 0,
+          textSnippet: `全局抽选 · ${currentLogin.uname || `UID_${currentLogin.uid}`}`,
+          publishTime: null,
+          stats: { commentCount: 0, forwardCount: 0, likeCount: 0 },
+          isCookieOwnerUp: true,
+        };
       }
+    }
 
-      let targetDetail: DynamicMeta | null =
-        !ignoreCache && existingCache?.detail?.upMid
-          ? existingCache.detail
-          : null;
+    if (activeAbortController.signal.aborted) {
+      return;
+    }
 
-      if (!targetDetail) {
-        if (mode === "dynamic") {
-          const preview = await collectDynamicViaBridge({
-            opusId: parsedOpusId.value!,
-            dimensions: [],
-            auth: activeAuth.value,
-            signal: activeAbortController.signal,
-            onProgress: (ev) => {
-              progressInfo.value = ev;
-            },
-          });
-          targetDetail = preview.detail;
-        } else if (mode === "video") {
-          const preview = await collectVideoViaBridge({
-            bvid: parsedVideo.value?.bvid,
-            aid: parsedVideo.value?.aid,
-            dimensions: [],
-            auth: activeAuth.value,
-            signal: activeAbortController.signal,
-            onProgress: (ev) => {
-              progressInfo.value = ev;
-            },
-          });
-          targetDetail = preview.detail;
-        } else if (currentLogin?.isLogin && currentLogin.uid) {
-          targetDetail = {
-            sourceType: "global",
-            targetKey: `global:${currentLogin.uid}`,
-            opusId: `global:${currentLogin.uid}`,
-            upMid: currentLogin.uid,
-            upName: currentLogin.uname || `UID_${currentLogin.uid}`,
-            upAvatar: currentLogin.face || "",
-            roomId: null,
-            commentOid: "",
-            commentType: 0,
-            textSnippet: `全局抽选 · ${currentLogin.uname || `UID_${currentLogin.uid}`}`,
-            publishTime: null,
-            stats: { commentCount: 0, forwardCount: 0, likeCount: 0 },
-            isCookieOwnerUp: true,
-          };
-        }
-      }
+    const targetUpMid = String(targetDetail?.upMid || "").trim();
+    const loginUid =
+      currentLogin?.isLogin && currentLogin.uid
+        ? String(currentLogin.uid).trim()
+        : "";
+    const isOwnContent = Boolean(
+      loginUid && targetUpMid && loginUid === targetUpMid,
+    );
+    const targetLabel =
+      mode === "video"
+        ? `视频 ${targetDetail?.bvid || parsedVideo.value?.displayLabel || ""}`
+        : mode === "global"
+          ? `全局粉丝池 · UID ${targetUpMid || "未知"}`
+          : `动态 Opus ${parsedOpusId.value || targetDetail?.opusId || ""}`;
 
-      if (activeAbortController.signal.aborted) {
-        return;
-      }
+    // 2. 全源前置检查：目标非当前登录 B 站 ID 本人时，先弹出「取消 / 继续」提醒
+    if (!skipOwnerConfirm && !isOwnContent) {
+      ownerMismatchPrompt.value = {
+        sourceMode: mode,
+        targetLabel,
+        targetTitle: targetDetail?.textSnippet || "",
+        targetUpMid: targetUpMid || "未知",
+        targetUpName: targetDetail?.upName || `UID_${targetUpMid || "未知"}`,
+        targetUpAvatar: targetDetail?.upAvatar || "",
+        loginUid,
+        loginUname: currentLogin?.uname || "",
+        isLoggedIn: Boolean(loginUid),
+        ignoreCache,
+        targetDetail,
+      };
+      return;
+    }
 
-      const targetUpMid = String(targetDetail?.upMid || "").trim();
-      const loginUid =
-        currentLogin?.isLogin && currentLogin.uid
-          ? String(currentLogin.uid).trim()
-          : "";
-      const isOwnContent = Boolean(
-        loginUid && targetUpMid && loginUid === targetUpMid,
-      );
+    // 3. 仅在需要拉取/核验是否关注且非完整粉丝列表场景下，校验「6. 高级设置 · 关注快速通道」状态
+    const willFetchFollowers = Boolean(
+      reqDims.includes("followers") &&
+      !needsFullFollowersScan.value &&
+      (ignoreCache ||
+        effectiveMissingDims.includes("followers") ||
+        effectiveMissingDims.length > 0 ||
+        existingCache?.dimensions.followers?.truncated),
+    );
 
-      if (!isOwnContent) {
-        const targetLabel =
-          mode === "video"
-            ? `视频 ${targetDetail?.bvid || parsedVideo.value?.displayLabel || ""}`
-            : mode === "global"
-              ? `全局粉丝池 · UID ${targetUpMid || "未知"}`
-              : `动态 Opus ${parsedOpusId.value || targetDetail?.opusId || ""}`;
-        ownerMismatchPrompt.value = {
-          sourceMode: mode,
+    if (willFetchFollowers) {
+      if (fastFollowerCheck.value && !isOwnContent) {
+        // 开启了快速通道，但检测并非 UP 主本人：直接弹窗报异常
+        fastChannelModal.value = {
+          kind: "error_not_owner",
           targetLabel,
-          targetTitle: targetDetail?.textSnippet || "",
           targetUpMid: targetUpMid || "未知",
           targetUpName: targetDetail?.upName || `UID_${targetUpMid || "未知"}`,
-          targetUpAvatar: targetDetail?.upAvatar || "",
           loginUid,
           loginUname: currentLogin?.uname || "",
           isLoggedIn: Boolean(loginUid),
           ignoreCache,
+          targetDetail,
+        };
+        return;
+      }
+
+      if (!fastFollowerCheck.value && isOwnContent && !skipFastChannelSuggest) {
+        // 关闭了快速通道，但检测是 UP 主本人：弹窗提醒可开启新方案加速
+        fastChannelModal.value = {
+          kind: "suggest_enable",
+          targetLabel,
+          targetUpMid: targetUpMid || "未知",
+          targetUpName: targetDetail?.upName || `UID_${targetUpMid || "未知"}`,
+          loginUid,
+          loginUname: currentLogin?.uname || "",
+          isLoggedIn: Boolean(loginUid),
+          ignoreCache,
+          targetDetail,
         };
         return;
       }
     }
+
+    const useFastFollowersNow = Boolean(
+      fastFollowerCheck.value &&
+      !needsFullFollowersScan.value &&
+      isOwnContent &&
+      reqDims.includes("followers"),
+    );
     let activeCache: CachedDynamicRecord;
     let collectWarnings: string[] = [];
     let usedDynamicCache = false;
@@ -740,6 +880,8 @@ const handleStartCollect = async (
           "danmaku",
           "reposts",
           "likes",
+          "guards",
+          "fansClub",
         ] as const) {
           for (const u of existingCache.dimensions[dim]?.users ?? []) {
             knownUidSet.add(u.uid);
@@ -781,6 +923,7 @@ const handleStartCollect = async (
           knownCandidateUids: knownUids,
           cachedMedalUids,
           cachedRelationUids,
+          fastFollowerCheck: useFastFollowersNow,
           signal: activeAbortController.signal,
           onProgress: (ev) => {
             progressInfo.value = ev;
@@ -796,6 +939,7 @@ const handleStartCollect = async (
           knownCandidateUids: knownUids,
           cachedMedalUids,
           cachedRelationUids,
+          fastFollowerCheck: useFastFollowersNow,
           signal: activeAbortController.signal,
           onProgress: (ev) => {
             progressInfo.value = ev;
@@ -805,8 +949,10 @@ const handleStartCollect = async (
         localPayload = await collectGlobalViaBridge({
           dimensions: dimsToFetch,
           auth: activeAuth.value,
+          knownCandidateUids: knownUids,
           cachedMedalUids,
           cachedRelationUids,
+          fastFollowerCheck: useFastFollowersNow,
           signal: activeAbortController.signal,
           onProgress: (ev) => {
             progressInfo.value = ev;
@@ -855,15 +1001,52 @@ const handleStartCollect = async (
       }
     }
 
-    // 若开启了「关注」，把本地 userRelations 中已缓存的关注正结果（含 mtime）回填至 followers 维度
-    if (
+    // 若开启了「关注」且为 UP 本人快速通道，自动回填 1 小时 userRelations 缓存并对新增未查候选人增量批量补验
+    if (useFastFollowersNow && mergedPayload.detail.upMid) {
+      const candidateForFastRel = new Set<string>();
+      for (const dim of [
+        "comments",
+        "danmaku",
+        "reposts",
+        "likes",
+        "guards",
+        "fansClub",
+      ] as const) {
+        for (const u of mergedPayload.dimensions[dim]?.users ?? []) {
+          candidateForFastRel.add(u.uid);
+        }
+      }
+      if (candidateForFastRel.size > 0) {
+        const fastSync = await syncOwnerFollowersFastIntoPayload({
+          payload: mergedPayload,
+          candidateUids: Array.from(candidateForFastRel),
+          auth: activeAuth.value,
+          ignoreCache,
+          signal: activeAbortController.signal,
+          onProgress: (ev) => {
+            progressInfo.value = ev;
+          },
+        });
+        if (fastSync.usedRelationCache) {
+          usedRelationCache = true;
+        }
+      }
+    } else if (
       reqDims.includes("followers") &&
       !ignoreCache &&
       mergedPayload.detail.upMid &&
       mode !== "global"
     ) {
+      // 常规路径：把本地 userRelations 中已缓存的关注正结果（含 mtime）回填至 followers 维度
       const candidateForRel = new Set<string>();
-      for (const dim of ["comments", "danmaku", "reposts", "likes"] as const) {
+      for (const dim of [
+        "comments",
+        "danmaku",
+        "reposts",
+        "likes",
+        "guards",
+        "fansClub",
+      ] as const) {
         for (const u of mergedPayload.dimensions[dim]?.users ?? []) {
           candidateForRel.add(u.uid);
         }
@@ -2961,6 +3144,123 @@ const handleSanitizeIntInput = (
           </div>
         </section>
 
+        <!-- 卡片 6：高级设置 -->
+        <section class="bento-card p-6 space-y-4">
+          <div class="flex items-center justify-between gap-3 flex-wrap">
+            <div class="flex items-center gap-2.5">
+              <div
+                class="w-8 h-8 rounded-xl bg-violet-50 dark:bg-violet-500/18 text-violet-600 dark:text-violet-300 flex items-center justify-center shrink-0"
+              >
+                <Settings2 class="w-4 h-4" />
+              </div>
+              <div>
+                <h2
+                  class="text-sm font-bold text-slate-800 dark:text-slate-100"
+                >
+                  6. 高级设置
+                </h2>
+                <p class="text-[11px] text-slate-400">
+                  针对大粉丝量 UP 主与特殊抽选场景的接口调度策略
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <!-- 关注状态快速校验通道开关 -->
+          <div
+            class="rounded-2xl p-4 border transition-all space-y-2.5"
+            :class="
+              needsFullFollowersScan
+                ? 'bg-slate-100/80 dark:bg-slate-800/55 border-slate-200 dark:border-slate-700 opacity-65'
+                : fastFollowerCheck
+                  ? 'bg-[#f4f3ff]/85 dark:bg-violet-500/12 border-[#7c7cf6] dark:border-violet-400/60'
+                  : 'bento-tile'
+            "
+          >
+            <div class="flex items-center justify-between gap-4">
+              <div class="space-y-1 min-w-0">
+                <div
+                  class="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2 flex-wrap"
+                >
+                  <Zap
+                    class="w-3.5 h-3.5 shrink-0"
+                    :class="
+                      needsFullFollowersScan
+                        ? 'text-slate-400'
+                        : fastFollowerCheck
+                          ? 'text-[#7c7cf6]'
+                          : 'text-slate-400'
+                    "
+                  />
+                  <span>关注状态快速校验通道</span>
+                  <span
+                    v-if="needsFullFollowersScan"
+                    class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-200/85 dark:bg-slate-700 text-slate-500 dark:text-slate-300"
+                  >
+                    需完整拉取粉丝列表
+                  </span>
+                  <span
+                    v-else-if="fastFollowerCheck"
+                    class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#eeecff] dark:bg-violet-500/20 text-[#5b5ce6] dark:text-violet-300"
+                  >
+                    默认开启 · 仅限 UP 主本人
+                  </span>
+                  <span
+                    v-else
+                    class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-200/75 dark:bg-white/10 text-slate-500 dark:text-slate-400"
+                  >
+                    已关闭 · 遍历粉丝列表
+                  </span>
+                </div>
+                <p
+                  class="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400"
+                >
+                  <template v-if="needsFullFollowersScan">
+                    当前仅选择了「{{
+                      sourceMode === "global" ? "UP 主粉丝" : "关注 UP 主"
+                    }}」，已需要完整遍历粉丝列表，快速通道不可用。
+                  </template>
+                  <template v-else>
+                    仅在勾选「关注 UP 主 / UP
+                    主粉丝」时生效。开启后跳过粉丝列表翻页，按 20 人/批直查 B
+                    站双向关系接口（互关自动校准关注时间），仅 UP 主本人可用。
+                  </template>
+                </p>
+              </div>
+
+              <button
+                type="button"
+                role="switch"
+                :aria-checked="fastFollowerCheck"
+                :disabled="needsFullFollowersScan"
+                @click="fastFollowerCheck = !fastFollowerCheck"
+                class="relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                :class="
+                  fastFollowerCheck && !needsFullFollowersScan
+                    ? 'bg-gradient-to-r from-[#7c7cf6] to-[#4f8ff7]'
+                    : 'bg-slate-300 dark:bg-slate-700'
+                "
+                :title="
+                  needsFullFollowersScan
+                    ? '当前需要完整拉取粉丝列表，快速通道已自动关闭'
+                    : fastFollowerCheck
+                      ? '点击关闭关注状态快速校验通道'
+                      : '点击开启关注状态快速校验通道'
+                "
+              >
+                <span
+                  class="inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition-transform"
+                  :class="
+                    fastFollowerCheck && !needsFullFollowersScan
+                      ? 'translate-x-6'
+                      : 'translate-x-1'
+                  "
+                />
+              </button>
+            </div>
+          </div>
+        </section>
+
         <!-- 错误提示 -->
         <div
           v-if="errorBanner"
@@ -3222,6 +3522,162 @@ const handleSanitizeIntInput = (
               >
                 继续拉取
               </button>
+            </div>
+          </div>
+        </div>
+      </transition>
+    </teleport>
+
+    <!-- 高级设置：关注快速校验通道异常报错 / 本人开启建议弹窗 -->
+    <teleport to="body">
+      <transition
+        enter-active-class="transition duration-200 ease-out"
+        enter-from-class="opacity-0"
+        enter-to-class="opacity-100"
+        leave-active-class="transition duration-150 ease-in"
+        leave-from-class="opacity-100"
+        leave-to-class="opacity-0"
+      >
+        <div
+          v-if="fastChannelModal"
+          class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/55 backdrop-blur-sm"
+          @click.self="handleCloseFastChannelModal"
+        >
+          <div class="bento-card w-full max-w-lg overflow-hidden">
+            <div
+              class="px-6 py-4 border-b border-[#e3ecf9] dark:border-[#24314a] flex items-center justify-between gap-3"
+            >
+              <div class="flex items-center gap-3 min-w-0">
+                <div
+                  class="w-10 h-10 rounded-2xl flex items-center justify-center shrink-0"
+                  :class="
+                    fastChannelModal.kind === 'error_not_owner'
+                      ? 'bg-rose-100/90 dark:bg-rose-500/20 text-rose-600 dark:text-rose-300'
+                      : 'bg-violet-100/90 dark:bg-violet-500/20 text-violet-600 dark:text-violet-300'
+                  "
+                >
+                  <AlertCircle
+                    v-if="fastChannelModal.kind === 'error_not_owner'"
+                    class="w-5 h-5"
+                  />
+                  <Zap v-else class="w-5 h-5" />
+                </div>
+                <div class="min-w-0">
+                  <h3
+                    class="text-base font-bold text-slate-800 dark:text-slate-100 truncate"
+                  >
+                    {{
+                      fastChannelModal.kind === "error_not_owner"
+                        ? "异常：快速通道仅限 UP 主本人使用"
+                        : "检测到本人内容 · 可开启快速校验通道"
+                    }}
+                  </h3>
+                  <p
+                    class="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5"
+                  >
+                    {{ fastChannelModal.targetLabel }}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                @click="handleCloseFastChannelModal"
+                class="p-2 rounded-xl text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors cursor-pointer"
+                aria-label="关闭"
+              >
+                <X class="w-4 h-4" />
+              </button>
+            </div>
+
+            <div class="p-6 space-y-4 text-xs leading-relaxed">
+              <div
+                v-if="fastChannelModal.kind === 'error_not_owner'"
+                class="rounded-2xl p-4 bg-rose-50/90 dark:bg-rose-500/12 border border-rose-200/90 dark:border-rose-500/30 text-rose-800 dark:text-rose-200 space-y-2"
+              >
+                <p class="font-bold">
+                  当前「6. 高级设置 →
+                  关注状态快速校验通道」处于开启状态，无法对非本人目标执行校验！
+                </p>
+                <p>
+                  B
+                  站批量关系接口仅能查询用户是否关注<strong>当前登录账号本人</strong>（当前登录：{{
+                    fastChannelModal.isLoggedIn
+                      ? `${fastChannelModal.loginUname || `UID_${fastChannelModal.loginUid}`} (UID
+                  ${fastChannelModal.loginUid})`
+                      : "未登录"
+                  }}），而目标内容作者为
+                  <strong
+                    >{{ fastChannelModal.targetUpName }} (UID
+                    {{ fastChannelModal.targetUpMid }})</strong
+                  >。
+                </p>
+                <p class="opacity-90">
+                  请切换为目标 UP
+                  主本人账号，或关闭快速通道改用常规「遍历粉丝列表」方案继续。
+                </p>
+              </div>
+
+              <div
+                v-else
+                class="rounded-2xl p-4 bg-violet-50/90 dark:bg-violet-500/12 border border-violet-200/90 dark:border-violet-500/30 text-violet-900 dark:text-violet-200 space-y-2"
+              >
+                <p class="font-bold">
+                  检测到该目标为当前登录账号本人（{{
+                    fastChannelModal.loginUname ||
+                    `UID_${fastChannelModal.loginUid}`
+                  }}）发布，推荐使用「关注状态快速校验通道」！
+                </p>
+                <p>
+                  当前快速通道处于关闭状态。开启后将完全跳过粉丝列表翻页，以
+                  <strong>20 人/批</strong
+                  >直接精准核验所有候选人的关注状态与关注时长，速度大幅提升且不受百万粉丝分页上限限制。
+                </p>
+              </div>
+            </div>
+
+            <div
+              class="px-6 py-4 border-t border-[#e3ecf9] dark:border-[#24314a] bg-[#f8fafd] dark:bg-[#101726]/70 flex items-center justify-end gap-2.5 flex-wrap"
+            >
+              <template v-if="fastChannelModal.kind === 'error_not_owner'">
+                <button
+                  type="button"
+                  @click="handleCloseFastChannelModal"
+                  class="btn-ghost text-xs px-4 py-2.5 border border-[#dce6f5] dark:border-[#293855]"
+                >
+                  取消返回
+                </button>
+                <button
+                  type="button"
+                  @click="handleDisableFastChannelAndContinue"
+                  class="btn-bili text-xs px-5 py-2.5"
+                >
+                  关闭快速通道并改用粉丝遍历
+                </button>
+              </template>
+              <template v-else>
+                <button
+                  type="button"
+                  @click="handleCloseFastChannelModal"
+                  class="btn-ghost text-xs px-3.5 py-2.5 border border-[#dce6f5] dark:border-[#293855]"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  @click="handleKeepLegacyFollowersAndContinue"
+                  class="btn-ghost text-xs px-4 py-2.5 border border-[#dce6f5] dark:border-[#293855] font-semibold"
+                >
+                  继续遍历粉丝列表
+                </button>
+                <button
+                  type="button"
+                  @click="handleEnableFastChannelAndContinue"
+                  class="btn-sky text-xs px-5 py-2.5"
+                >
+                  <Zap class="w-3.5 h-3.5" />
+                  <span>开启快速通道并继续</span>
+                </button>
+              </template>
             </div>
           </div>
         </div>

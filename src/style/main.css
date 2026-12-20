@@ -236,3 +236,207 @@ body {
   transform: scale(0.94) translateY(-10px);
   max-height: 0;
 }
+
+/* ===== 抽卡模式：3D 翻牌、编号卡背与洗牌动效 ===== */
+.card-scene {
+  perspective: 960px;
+  transition: transform 0.2s ease;
+}
+
+.card-scene-pickable:hover {
+  transform: translateY(-3px);
+}
+
+.card-flipper {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  transform-style: preserve-3d;
+  transition: transform 0.52s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.card-flipper.is-facedown {
+  transform: rotateY(180deg);
+}
+
+.card-face-front,
+.card-face-back {
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+.card-face-back {
+  position: absolute;
+  inset: 0;
+  transform: rotateY(180deg);
+  border-radius: 1rem;
+  overflow: hidden;
+  background:
+    radial-gradient(
+      circle at 18% 20%,
+      rgba(251, 114, 153, 0.18),
+      transparent 52%
+    ),
+    radial-gradient(
+      circle at 84% 82%,
+      rgba(124, 124, 246, 0.2),
+      transparent 54%
+    ),
+    linear-gradient(145deg, #fff4f8 0%, #f3f1ff 50%, #ecf4ff 100%);
+  border: 1.5px solid rgba(226, 198, 232, 0.9);
+  box-shadow:
+    inset 0 0 0 4px rgba(255, 255, 255, 0.65),
+    0 4px 12px -6px rgba(124, 124, 246, 0.28);
+}
+
+.dark .card-face-back {
+  background:
+    radial-gradient(
+      circle at 18% 20%,
+      rgba(251, 114, 153, 0.22),
+      transparent 52%
+    ),
+    radial-gradient(
+      circle at 84% 82%,
+      rgba(124, 124, 246, 0.26),
+      transparent 54%
+    ),
+    linear-gradient(145deg, #271a35 0%, #1c2241 52%, #15253e 100%);
+  border-color: rgba(145, 134, 224, 0.42);
+  box-shadow:
+    inset 0 0 0 4px rgba(255, 255, 255, 0.05),
+    0 6px 14px -6px rgba(0, 0, 0, 0.55);
+}
+
+.card-back-inner-frame {
+  position: absolute;
+  inset: 6px;
+  border-radius: 0.72rem;
+  border: 1px dashed rgba(251, 114, 153, 0.45);
+  pointer-events: none;
+}
+
+.dark .card-back-inner-frame {
+  border-color: rgba(167, 139, 250, 0.38);
+}
+
+/* 洗牌流光扫过特效 */
+@keyframes cardBackShimmer {
+  0% {
+    transform: translateX(-140%) skewX(-22deg);
+    opacity: 0;
+  }
+  30% {
+    opacity: 0.85;
+  }
+  100% {
+    transform: translateX(220%) skewX(-22deg);
+    opacity: 0;
+  }
+}
+
+.card-shimmer-sweep::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 55%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.62) 50%,
+    transparent 100%
+  );
+  animation: cardBackShimmer 0.95s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.dark .card-shimmer-sweep::after {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.22) 50%,
+    transparent 100%
+  );
+}
+
+/* 大池子轻量 GPU 波形交叉洗牌动画 */
+@keyframes shuffleWaveEven {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) rotate(0deg) scale(1);
+  }
+  25% {
+    transform: translate3d(10px, -7px, 0) rotate(3.2deg) scale(0.96);
+  }
+  50% {
+    transform: translate3d(-8px, 5px, 0) rotate(-2.8deg) scale(1.02);
+  }
+  75% {
+    transform: translate3d(6px, 6px, 0) rotate(2deg) scale(0.97);
+  }
+}
+
+@keyframes shuffleWaveOdd {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) rotate(0deg) scale(1);
+  }
+  25% {
+    transform: translate3d(-10px, 7px, 0) rotate(-3.2deg) scale(0.96);
+  }
+  50% {
+    transform: translate3d(8px, -5px, 0) rotate(2.8deg) scale(1.02);
+  }
+  75% {
+    transform: translate3d(-6px, -6px, 0) rotate(-2deg) scale(0.97);
+  }
+}
+
+.card-wave-even {
+  animation: shuffleWaveEven 0.85s ease-in-out infinite;
+}
+
+.card-wave-odd {
+  animation: shuffleWaveOdd 0.85s ease-in-out infinite;
+}
+
+/* 抽卡模式中「筛卡」选块消失的平滑过渡 */
+.card-action-fade-enter-active,
+.card-action-fade-leave-active {
+  transition:
+    opacity 0.35s ease,
+    transform 0.35s cubic-bezier(0.22, 1, 0.36, 1),
+    max-width 0.38s ease;
+  overflow: hidden;
+}
+
+.card-action-fade-enter-from,
+.card-action-fade-leave-to {
+  opacity: 0;
+  transform: scale(0.9);
+  max-width: 0;
+}
+
+/* 未选「选卡 / 筛卡」误点卡片时的轻柔提醒抖动 */
+@keyframes gentleShake {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  20% {
+    transform: translateX(-5px);
+  }
+  40% {
+    transform: translateX(5px);
+  }
+  60% {
+    transform: translateX(-3px);
+  }
+  80% {
+    transform: translateX(3px);
+  }
+}
+
+.animate-gentle-shake {
+  animation: gentleShake 0.38s ease-in-out;
+}

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         猫猫小破站抽选助手 · 安全签名桥接脚本
 // @namespace    https://biliselection.nanorocky.top/
-// @version      1.7
+// @version      1.8
 // @description  严格绑定 biliselection.nanorocky.top，采用 ECDSA P-256 非对称验签 + 1 秒混淆时间戳 + 一次性 Nonce 防重放保护；全量直连 B 站接口（支持动态 / 视频 / 全局抽选与无感浏览器登录态），零后端、Cookie 永不外传
 // @author       NanoRocky
 // @license      AGPL-3.0-only
@@ -53,6 +53,8 @@
   ];
   const MAX_PAGES_PER_DIM = 80;
   const LOCAL_SELF_RELATION_VERIFY_CAP = 2000;
+  const FAST_RELATION_BATCH_SIZE = 20;
+  const FAST_RELATION_VERIFY_CAP = 10000;
   const LOCAL_MEDAL_WALL_VERIFY_CAP = 500;
 
   function isAllowedOrigin(origin) {
@@ -1263,17 +1265,273 @@
     };
   }
 
-  /** 通用 UP 主粉丝拉取（UP 本人叠加 acc/relation 精准补验，跳过已缓存关注 UID 并回传正负结论） */
-  async function fetchFollowersShared({
+  /**
+   * UP 主本人快速通道：完全跳过粉丝列表翻页，按 20 人/批直查 x/relation/interrelations
+   * - is_followed === true && attribute === 0（单向粉丝）：mtime 直接等于对方关注我的精确时间戳
+   * - is_followed === true && attribute !== 0（互相关注）：仅对这极少数人补查 acc/relation 获取精确 be_relation.mtime
+   * - 若某批 interrelations 异常，自动降级对该批单查 acc/relation 兜底
+   */
+  async function verifyFollowersByInterrelations({
     upMid,
-    isCookieOwnerUp,
-    navUid,
     candidateUids,
     cachedRelationUids,
     auth,
     onProgress,
     assertNotAborted,
   }) {
+    const userMap = new Map();
+    const checkedRelations = [];
+    const cachedRelSet = new Set(
+      Array.isArray(cachedRelationUids)
+        ? cachedRelationUids.map((x) => String(x))
+        : [],
+    );
+
+    const uniquePending = [];
+    const seen = new Set();
+    for (const raw of Array.isArray(candidateUids) ? candidateUids : []) {
+      const uid = String(raw || "").trim();
+      if (
+        !uid ||
+        !/^\d+$/.test(uid) ||
+        uid === String(upMid) ||
+        cachedRelSet.has(uid) ||
+        seen.has(uid)
+      ) {
+        continue;
+      }
+      seen.add(uid);
+      uniquePending.push(uid);
+    }
+
+    const truncated = uniquePending.length > FAST_RELATION_VERIFY_CAP;
+    const unchecked = uniquePending.slice(0, FAST_RELATION_VERIFY_CAP);
+    if (unchecked.length === 0) {
+      return { userMap, checkedRelations, truncated: false, warning: undefined };
+    }
+
+    const mutualQueue = [];
+    const fallbackSingleQueue = [];
+    let processed = 0;
+
+    onProgress?.({
+      stage: "followers",
+      message: `正在通过快速通道批量核验关注状态（0/${unchecked.length}）`,
+      current: 0,
+      total: unchecked.length,
+    });
+
+    for (let i = 0; i < unchecked.length; i += FAST_RELATION_BATCH_SIZE) {
+      assertNotAborted();
+      const batch = unchecked.slice(i, i + FAST_RELATION_BATCH_SIZE);
+      try {
+        const env = await gmGetJson(
+          `https://api.bilibili.com/x/relation/interrelations?fids=${batch.join(",")}`,
+          {
+            auth,
+            referer: `https://space.bilibili.com/${upMid}/fans/fans`,
+            timeout: 10000,
+          },
+        );
+        if (env?.code === 0 && env?.data && typeof env.data === "object") {
+          for (const uid of batch) {
+            const rec = env.data[uid];
+            if (!rec || typeof rec !== "object") {
+              fallbackSingleQueue.push(uid);
+              continue;
+            }
+            const isFollowed = Boolean(rec.is_followed);
+            const attr = Number(rec.attribute || 0);
+            const mtime = Number(rec.mtime || 0) || 0;
+            if (!isFollowed) {
+              checkedRelations.push({ uid, followed: false });
+            } else if (attr === 0) {
+              // 普通单向粉丝：interrelations.mtime 即对方关注我的精确时间戳
+              checkedRelations.push({
+                uid,
+                followed: true,
+                ...(mtime > 0 ? { followTime: mtime } : {}),
+              });
+              userMap.set(uid, {
+                uid,
+                uname: `UID_${uid}`,
+                avatar: "",
+                actionTime: mtime || undefined,
+              });
+            } else {
+              // 互相关注（attribute === 6）：interrelations.mtime 是我关注对方的时间，需补查 be_relation.mtime
+              mutualQueue.push({ uid, fallbackMtime: mtime });
+            }
+          }
+        } else {
+          fallbackSingleQueue.push(...batch);
+        }
+      } catch {
+        fallbackSingleQueue.push(...batch);
+      }
+
+      processed += batch.length;
+      onProgress?.({
+        stage: "followers",
+        message: `正在通过快速通道批量核验关注状态（${processed}/${unchecked.length}，已命中粉丝 ${userMap.size + mutualQueue.length} 人）`,
+        current: processed,
+        total: unchecked.length,
+      });
+
+      if (i + FAST_RELATION_BATCH_SIZE < unchecked.length) {
+        await sleepWithJitter(170);
+      }
+    }
+
+    // 对极少数互关好友补查精确的 be_relation.mtime
+    if (mutualQueue.length > 0) {
+      let mDone = 0;
+      for (const item of mutualQueue) {
+        assertNotAborted();
+        mDone += 1;
+        let followed = true;
+        let resolvedMtime = item.fallbackMtime;
+        try {
+          const relEnv = await gmGetWbiJson(
+            "https://api.bilibili.com/x/space/wbi/acc/relation",
+            { mid: item.uid },
+            {
+              auth,
+              referer: `https://space.bilibili.com/${item.uid}`,
+              timeout: 10000,
+            },
+          );
+          if (relEnv?.code === 0) {
+            const beRel = relEnv?.data?.be_relation || {};
+            const beAttr = Number(beRel.attribute || 0);
+            followed = beAttr === 2 || beAttr === 6;
+            const beMtime = Number(beRel.mtime || 0) || 0;
+            if (beMtime > 0) resolvedMtime = beMtime;
+          }
+        } catch {
+          // 互关单查偶发失败时保留 interrelations 的关注结论与兜底时间戳
+        }
+        checkedRelations.push({
+          uid: item.uid,
+          followed,
+          ...(followed && resolvedMtime > 0
+            ? { followTime: resolvedMtime }
+            : {}),
+        });
+        if (followed) {
+          userMap.set(item.uid, {
+            uid: item.uid,
+            uname: `UID_${item.uid}`,
+            avatar: "",
+            actionTime: resolvedMtime || undefined,
+          });
+        }
+        if (mDone % 3 === 0 || mDone === mutualQueue.length) {
+          onProgress?.({
+            stage: "followers",
+            message: `正在校准互关好友精确关注时间（${mDone}/${mutualQueue.length}）`,
+            current: mDone,
+            total: mutualQueue.length,
+          });
+        }
+        if (mDone < mutualQueue.length) {
+          await sleepWithJitter(180);
+        }
+      }
+    }
+
+    // 若有批量请求失败的批次，自动降级单查 acc/relation 兜底
+    if (fallbackSingleQueue.length > 0) {
+      let fDone = 0;
+      for (const uid of fallbackSingleQueue) {
+        assertNotAborted();
+        fDone += 1;
+        try {
+          const relEnv = await gmGetWbiJson(
+            "https://api.bilibili.com/x/space/wbi/acc/relation",
+            { mid: uid },
+            {
+              auth,
+              referer: `https://space.bilibili.com/${uid}`,
+              timeout: 10000,
+            },
+          );
+          if (relEnv?.code === 0) {
+            const beRel = relEnv?.data?.be_relation || {};
+            const attr = Number(beRel.attribute || 0);
+            const followed = attr === 2 || attr === 6;
+            const mtime = Number(beRel.mtime || 0) || 0;
+            checkedRelations.push({
+              uid,
+              followed,
+              ...(followed && mtime > 0 ? { followTime: mtime } : {}),
+            });
+            if (followed) {
+              userMap.set(uid, {
+                uid,
+                uname: `UID_${uid}`,
+                avatar: "",
+                actionTime: mtime || undefined,
+              });
+            }
+          }
+        } catch {
+          // 单人忽略
+        }
+        if (fDone % 3 === 0 || fDone === fallbackSingleQueue.length) {
+          onProgress?.({
+            stage: "followers",
+            message: `正在兜底核验关注状态（${fDone}/${fallbackSingleQueue.length}）`,
+            current: fDone,
+            total: fallbackSingleQueue.length,
+          });
+        }
+        if (fDone < fallbackSingleQueue.length) {
+          await sleepWithJitter(190);
+        }
+      }
+    }
+
+    const warning = truncated
+      ? `快速通道单次核验上限为 ${FAST_RELATION_VERIFY_CAP} 人，已优先完成前 ${FAST_RELATION_VERIFY_CAP} 位候选人核验`
+      : undefined;
+
+    return { userMap, checkedRelations, truncated, warning };
+  }
+
+  /** 通用 UP 主粉丝拉取（支持 UP 本人快速通道批量直查，或常规粉丝列表遍历 + 精准补验） */
+  async function fetchFollowersShared({
+    upMid,
+    isCookieOwnerUp,
+    navUid,
+    candidateUids,
+    cachedRelationUids,
+    fastFollowerCheck = false,
+    auth,
+    onProgress,
+    assertNotAborted,
+  }) {
+    // UP 主本人开启快速通道：直接按候选人批量核验关注状态，完全跳过粉丝列表翻页
+    if (fastFollowerCheck && isCookieOwnerUp) {
+      const fastRes = await verifyFollowersByInterrelations({
+        upMid,
+        candidateUids,
+        cachedRelationUids,
+        auth,
+        onProgress,
+        assertNotAborted,
+      });
+      return {
+        dimension: {
+          users: Array.from(fastRes.userMap.values()),
+          fetchedAt: Date.now(),
+          truncated: fastRes.truncated,
+          ...(fastRes.warning ? { warning: fastRes.warning } : {}),
+        },
+        checkedRelations: fastRes.checkedRelations,
+      };
+    }
+
     const userMap = new Map();
     const checkedRelations = [];
     const cachedRelSet = new Set(
@@ -1620,7 +1878,7 @@
           ? params.knownCandidateUids.map((x) => String(x))
           : [],
       );
-      for (const dim of ["comments", "reposts", "likes"]) {
+      for (const dim of ["comments", "reposts", "likes", "guards", "fansClub"]) {
         for (const u of resultDimensions[dim]?.users || []) {
           candidateSet.add(u.uid);
         }
@@ -1631,6 +1889,7 @@
         navUid: navStatus.uid,
         candidateUids: Array.from(candidateSet),
         cachedRelationUids: params?.cachedRelationUids,
+        fastFollowerCheck: Boolean(params?.fastFollowerCheck),
         auth,
         onProgress,
         assertNotAborted,
@@ -2196,7 +2455,14 @@
           ? params.knownCandidateUids.map((x) => String(x))
           : [],
       );
-      for (const dim of ["comments", "danmaku", "reposts", "likes"]) {
+      for (const dim of [
+        "comments",
+        "danmaku",
+        "reposts",
+        "likes",
+        "guards",
+        "fansClub",
+      ]) {
         for (const u of resultDimensions[dim]?.users || []) {
           candidateSet.add(u.uid);
         }
@@ -2207,6 +2473,7 @@
         navUid: navStatus.uid,
         candidateUids: Array.from(candidateSet),
         cachedRelationUids: params?.cachedRelationUids,
+        fastFollowerCheck: Boolean(params?.fastFollowerCheck),
         auth,
         onProgress,
         assertNotAborted,
@@ -2317,10 +2584,33 @@
 
     const checkedMedals = [];
     const checkedRelations = [];
+    const useFastFollowers = Boolean(params?.fastFollowerCheck);
+
+    // 若开启快速通道且同时需要粉丝团 + 粉丝，则先拉粉丝团名单再交给快速通道批量校验关注，彻底免翻粉丝列表
+    if (useFastFollowers && requestedSet.has("fansClub")) {
+      const fcRes = await fetchFansClubShared({
+        upMid,
+        roomId,
+        candidateUids: [],
+        cachedMedalUids: params?.cachedMedalUids,
+        auth,
+        onProgress,
+        assertNotAborted,
+      });
+      resultDimensions.fansClub = fcRes.dimension;
+      checkedMedals.push(...fcRes.checkedMedals);
+    }
 
     if (requestedSet.has("followers")) {
-      const candidateSet = new Set();
+      const candidateSet = new Set(
+        Array.isArray(params?.knownCandidateUids)
+          ? params.knownCandidateUids.map((x) => String(x))
+          : [],
+      );
       for (const u of resultDimensions.guards?.users || []) {
+        candidateSet.add(u.uid);
+      }
+      for (const u of resultDimensions.fansClub?.users || []) {
         candidateSet.add(u.uid);
       }
       const flRes = await fetchFollowersShared({
@@ -2329,6 +2619,7 @@
         navUid: navStatus.uid,
         candidateUids: Array.from(candidateSet),
         cachedRelationUids: params?.cachedRelationUids,
+        fastFollowerCheck: useFastFollowers && candidateSet.size > 0,
         auth,
         onProgress,
         assertNotAborted,
@@ -2337,8 +2628,8 @@
       checkedRelations.push(...flRes.checkedRelations);
     }
 
-    if (requestedSet.has("fansClub")) {
-      // 若同时拉了粉丝列表，将粉丝一并交由 MedalWall 补查（跳过已缓存 UID）
+    if (!useFastFollowers && requestedSet.has("fansClub")) {
+      // 若走传统粉丝列表遍历，将粉丝一并交由 MedalWall 补查（跳过已缓存 UID）
       const followerUids = (resultDimensions.followers?.users || []).map(
         (u) => u.uid,
       );
@@ -2545,6 +2836,39 @@
     };
   }
 
+  /** UP 本人快速通道：对指定候选人 UID 列表批量核验是否关注当前登录账号（20 人/批 + 互关校准） */
+  async function verifyFollowersBatch(params, callbacks) {
+    const auth = normalizeAuth(params?.auth);
+    const navStatus = await checkAuthStatus(auth);
+    if (!navStatus.isLogin || !navStatus.uid) {
+      throw new Error("未检测到有效的 B 站登录态，无法使用关注快速校验通道");
+    }
+    const targetUpMid = String(params?.targetUpMid || navStatus.uid).trim();
+    if (targetUpMid && targetUpMid !== navStatus.uid) {
+      throw new Error(
+        `当前登录账号 (UID ${navStatus.uid}) 与目标 UP 主 (UID ${targetUpMid}) 不一致，快速校验通道仅限 UP 主本人使用`,
+      );
+    }
+    const assertNotAborted = makeAbortGuard(callbacks?.isAborted);
+    const res = await verifyFollowersByInterrelations({
+      upMid: navStatus.uid,
+      candidateUids: Array.isArray(params?.candidateUids)
+        ? params.candidateUids
+        : [],
+      cachedRelationUids: Array.isArray(params?.cachedRelationUids)
+        ? params.cachedRelationUids
+        : [],
+      auth,
+      onProgress: callbacks?.onProgress,
+      assertNotAborted,
+    });
+    return {
+      checkedRelations: res.checkedRelations,
+      truncated: res.truncated,
+      ...(res.warning ? { warning: res.warning } : {}),
+    };
+  }
+
   // ==========================================================================
   // 四、唯一签名调用入口（所有内部能力严格隐藏在闭包内，拒绝任何未签名调用）
   // ==========================================================================
@@ -2557,6 +2881,7 @@
     fetchUserMedalWall: (payload) => fetchUserMedalWall(payload),
     fetchUserRecentDynamics: (payload) => fetchUserRecentDynamics(payload),
     checkCandidateFollowsUp: (payload) => checkCandidateFollowsUp(payload),
+    verifyFollowersBatch: (payload, cbs) => verifyFollowersBatch(payload, cbs),
   };
 
   async function invoke(signedEnvelope, callbacks) {
