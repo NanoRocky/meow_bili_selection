@@ -284,6 +284,29 @@ export interface WinnerRecord {
   drawnAt: number;
 }
 
+/** 接口请求在自动重试后仍失败时，交由用户决策的处理动作 */
+export type BridgeFailureDecision =
+  "retry" | "wait_retry" | "skip_continue" | "abort";
+
+/** 报告给前端弹窗展示的接口失败详情 */
+export interface BridgeFailureInfo {
+  stage: CollectProgressEvent["stage"];
+  apiLabel: string;
+  message: string;
+  httpStatus?: number;
+  biliCode?: number;
+  isRateLimited: boolean;
+  is412: boolean;
+  autoRetryCount: number;
+  allowSkip: boolean;
+}
+
+/** 跨沙箱安全回调形式（避免隔离上下文 Promise 兼容问题） */
+export type BridgeFailureHandler = (
+  info: BridgeFailureInfo,
+  resolve: (decision: BridgeFailureDecision) => void,
+) => void;
+
 /** 油猴安全桥接脚本注入到 window 的唯一非对称签名调用入口 */
 export interface MeowBiliBridge {
   version: string;
@@ -296,6 +319,7 @@ export interface MeowBiliBridge {
     callbacks?: {
       onProgress?: (ev: CollectProgressEvent) => void;
       isAborted?: () => boolean;
+      onRequestFailure?: BridgeFailureHandler;
     },
   ) => Promise<T>;
 }

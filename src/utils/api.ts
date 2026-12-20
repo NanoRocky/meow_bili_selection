@@ -6,6 +6,9 @@
 import type {
   BiliAuthStatus,
   BiliUserItem,
+  BridgeFailureDecision,
+  BridgeFailureHandler,
+  BridgeFailureInfo,
   CandidateProfile,
   CollectProgressEvent,
   CollectResponsePayload,
@@ -123,11 +126,190 @@ async function invokeSignedBridge<T>(
   callbacks?: {
     onProgress?: (ev: CollectProgressEvent) => void;
     isAborted?: () => boolean;
+    onRequestFailure?: BridgeFailureHandler;
   },
 ): Promise<T> {
   const bridge = ensureSignedBridgeReady();
   const envelope = await signBridgeCall(method, payload);
   return await bridge.invoke!<T>(envelope, callbacks);
+}
+
+function createFrontendAbortError(msg = "已取消本次拉取操作"): Error {
+  const err = new Error(msg);
+  err.name = "AbortError";
+  return err;
+}
+
+async function sleepInterruptible(
+  ms: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  const end = Date.now() + Math.max(0, ms);
+  while (Date.now() < end) {
+    if (signal?.aborted) throw createFrontendAbortError();
+    await sleep(Math.min(180, Math.max(20, end - Date.now())));
+  }
+  if (signal?.aborted) throw createFrontendAbortError();
+}
+
+async function sleepCountdownProgress(
+  ms: number,
+  params: {
+    stage: CollectProgressEvent["stage"];
+    signal?: AbortSignal;
+    onProgress?: (ev: CollectProgressEvent) => void;
+    buildMessage: (remainSec: number) => string;
+  },
+): Promise<void> {
+  const end = Date.now() + Math.max(0, ms);
+  let lastSec = -1;
+  while (true) {
+    if (params.signal?.aborted) throw createFrontendAbortError();
+    const remain = end - Date.now();
+    if (remain <= 0) break;
+    const sec = Math.ceil(remain / 1000);
+    if (sec !== lastSec) {
+      lastSec = sec;
+      params.onProgress?.({
+        stage: params.stage,
+        message: params.buildMessage(sec),
+        current: 0,
+      });
+    }
+    await sleep(Math.min(180, remain));
+  }
+  if (params.signal?.aborted) throw createFrontendAbortError();
+}
+
+function askFailureHandler(
+  handler: BridgeFailureHandler,
+  info: BridgeFailureInfo,
+): Promise<BridgeFailureDecision> {
+  return new Promise((resolve) => {
+    let settled = false;
+    handler(info, (decision) => {
+      if (settled) return;
+      settled = true;
+      resolve(decision);
+    });
+  });
+}
+
+/**
+ * 面向前端外层调用的统一兜底重试封装：
+ * - v1.9+ 油猴脚本内部已自带自动重试 + 412 冷却 + onRequestFailure 决策；
+ * - 若遇到未升级旧版脚本或签名通道偶发异常，外层依然兜底自动重试并交由 onRequestFailure 弹窗由用户决定（绝不静默忽略）。
+ */
+async function callBridgeTaskWithGuard<T>(params: {
+  method: string;
+  payload: Record<string, unknown>;
+  stage: CollectProgressEvent["stage"];
+  apiLabel: string;
+  allowSkip?: boolean;
+  onProgress?: (ev: CollectProgressEvent) => void;
+  signal?: AbortSignal;
+  onRequestFailure?: BridgeFailureHandler;
+}): Promise<{
+  data?: T;
+  skipped: boolean;
+  skipReason?: string;
+  hit412: boolean;
+}> {
+  let hit412 = false;
+  let outerRetry = 0;
+  const wrappedFailure: BridgeFailureHandler | undefined =
+    params.onRequestFailure
+      ? (info, done) => {
+          if (info.is412) hit412 = true;
+          params.onRequestFailure!(info, done);
+        }
+      : undefined;
+
+  while (true) {
+    if (params.signal?.aborted) throw createFrontendAbortError();
+    try {
+      const res = await invokeSignedBridge<
+        T & { skipped?: boolean; skipReason?: string }
+      >(params.method, params.payload, {
+        onProgress: params.onProgress,
+        isAborted: () => Boolean(params.signal?.aborted),
+        onRequestFailure: wrappedFailure,
+      });
+      if (res && typeof res === "object" && res.skipped === true) {
+        return {
+          skipped: true,
+          skipReason: res.skipReason || `${params.apiLabel}已由用户跳过`,
+          hit412,
+        };
+      }
+      return { data: res, skipped: false, hit412 };
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") throw err;
+      const msg =
+        err instanceof Error ? err.message : String(err || "请求失败");
+      const is412 = /\b412\b|-412/.test(msg);
+      const isRateLimited = is412 || /\b429\b|-352|-509/.test(msg);
+      if (is412) hit412 = true;
+
+      if (outerRetry < 2) {
+        outerRetry += 1;
+        const waitMs = is412
+          ? outerRetry === 1
+            ? 15000
+            : 35000
+          : isRateLimited
+            ? outerRetry === 1
+              ? 3000
+              : 8000
+            : outerRetry === 1
+              ? 1500
+              : 3500;
+        await sleepCountdownProgress(waitMs, {
+          stage: params.stage,
+          signal: params.signal,
+          onProgress: params.onProgress,
+          buildMessage: (sec) =>
+            is412
+              ? `触发 B 站 412 频控（${params.apiLabel}），等待 ${sec}s 后第 ${outerRetry}/2 次重试...`
+              : `${params.apiLabel}失败，等待 ${sec}s 后第 ${outerRetry}/2 次重试...`,
+        });
+        continue;
+      }
+
+      if (params.onRequestFailure) {
+        const decision = await askFailureHandler(params.onRequestFailure, {
+          stage: params.stage,
+          apiLabel: params.apiLabel,
+          message: msg,
+          isRateLimited,
+          is412,
+          autoRetryCount: outerRetry,
+          allowSkip: params.allowSkip !== false,
+        });
+        if (decision === "retry") {
+          outerRetry = 0;
+          continue;
+        }
+        if (decision === "wait_retry") {
+          outerRetry = 0;
+          await sleepCountdownProgress(30000, {
+            stage: params.stage,
+            signal: params.signal,
+            onProgress: params.onProgress,
+            buildMessage: (sec) =>
+              `正在冷却等待 ${sec}s 后重试「${params.apiLabel}」...`,
+          });
+          continue;
+        }
+        if (decision === "skip_continue" && params.allowSkip !== false) {
+          return { skipped: true, skipReason: msg, hit412 };
+        }
+        throw createFrontendAbortError("用户已中止本次拉取操作");
+      }
+
+      throw err;
+    }
+  }
 }
 
 /** 检测浏览器登录态或手动填写的 Cookie 是否有效 */
@@ -159,6 +341,7 @@ export async function collectDynamicViaBridge(params: {
   fastFollowerCheck?: boolean;
   onProgress?: (ev: CollectProgressEvent) => void;
   signal?: AbortSignal;
+  onRequestFailure?: BridgeFailureHandler;
 }): Promise<CollectResponsePayload> {
   return await invokeSignedBridge<CollectResponsePayload>(
     "collectDynamic",
@@ -174,6 +357,7 @@ export async function collectDynamicViaBridge(params: {
     {
       onProgress: params.onProgress,
       isAborted: () => Boolean(params.signal?.aborted),
+      onRequestFailure: params.onRequestFailure,
     },
   );
 }
@@ -191,6 +375,7 @@ export async function collectVideoViaBridge(params: {
   fastFollowerCheck?: boolean;
   onProgress?: (ev: CollectProgressEvent) => void;
   signal?: AbortSignal;
+  onRequestFailure?: BridgeFailureHandler;
 }): Promise<CollectResponsePayload> {
   return await invokeSignedBridge<CollectResponsePayload>(
     "collectVideo",
@@ -208,6 +393,7 @@ export async function collectVideoViaBridge(params: {
     {
       onProgress: params.onProgress,
       isAborted: () => Boolean(params.signal?.aborted),
+      onRequestFailure: params.onRequestFailure,
     },
   );
 }
@@ -222,6 +408,7 @@ export async function collectGlobalViaBridge(params: {
   fastFollowerCheck?: boolean;
   onProgress?: (ev: CollectProgressEvent) => void;
   signal?: AbortSignal;
+  onRequestFailure?: BridgeFailureHandler;
 }): Promise<CollectResponsePayload> {
   return await invokeSignedBridge<CollectResponsePayload>(
     "collectGlobal",
@@ -236,6 +423,7 @@ export async function collectGlobalViaBridge(params: {
     {
       onProgress: params.onProgress,
       isAborted: () => Boolean(params.signal?.aborted),
+      onRequestFailure: params.onRequestFailure,
     },
   );
 }
@@ -252,6 +440,7 @@ export async function syncOwnerFollowersFastIntoPayload(params: {
   ignoreCache?: boolean;
   onProgress?: (ev: CollectProgressEvent) => void;
   signal?: AbortSignal;
+  onRequestFailure?: BridgeFailureHandler;
 }): Promise<{ usedRelationCache: boolean; fetchedCount: number }> {
   const {
     payload,
@@ -260,6 +449,7 @@ export async function syncOwnerFollowersFastIntoPayload(params: {
     ignoreCache = false,
     onProgress,
     signal,
+    onRequestFailure,
   } = params;
   const upMid = String(payload.detail.upMid || "").trim();
   if (!upMid || !payload.detail.isCookieOwnerUp || candidateUids.length === 0) {
@@ -336,6 +526,7 @@ export async function syncOwnerFollowersFastIntoPayload(params: {
       {
         onProgress,
         isAborted: () => Boolean(signal?.aborted),
+        onRequestFailure,
       },
     );
     const now = Date.now();
@@ -384,16 +575,22 @@ export async function syncOwnerFollowersFastIntoPayload(params: {
   return { usedRelationCache, fetchedCount };
 }
 
-/** 非本人 UP 场景下补充核验候选人公开关注列表（带 1 小时正负结果与关注时间缓存） */
+/** 非本人 UP 场景下补充核验候选人公开关注列表（带 1 小时正负结果缓存、自动重试与失败弹窗决策） */
 export async function checkCandidateFollowsViaBridge(
   uid: string,
   targetUpMid: string,
   auth: LocalAuthConfig,
   ignoreCache = false,
+  callbacks?: {
+    onProgress?: (ev: CollectProgressEvent) => void;
+    signal?: AbortSignal;
+    onRequestFailure?: BridgeFailureHandler;
+  },
 ): Promise<{
   status: "followed" | "not_followed" | "private" | "unknown";
   followTime?: number;
   fromCache: boolean;
+  skipped?: boolean;
 }> {
   if (!ignoreCache) {
     const map = await getCachedUserRelationsMap(targetUpMid, [uid]);
@@ -406,14 +603,23 @@ export async function checkCandidateFollowsViaBridge(
       };
     }
   }
-  const res = await invokeSignedBridge<{
+  const guarded = await callBridgeTaskWithGuard<{
     status: "followed" | "not_followed" | "private" | "unknown";
     followTime?: number;
-  }>("checkCandidateFollowsUp", {
-    uid,
-    targetUpMid,
-    auth,
+  }>({
+    method: "checkCandidateFollowsUp",
+    payload: { uid, targetUpMid, auth },
+    stage: "local-enrich",
+    apiLabel: `核验候选人公开关注列表（UID ${uid}）`,
+    allowSkip: true,
+    onProgress: callbacks?.onProgress,
+    signal: callbacks?.signal,
+    onRequestFailure: callbacks?.onRequestFailure,
   });
+  if (guarded.skipped || !guarded.data) {
+    return { status: "unknown", fromCache: false, skipped: true };
+  }
+  const res = guarded.data;
   if (res.status === "followed" || res.status === "not_followed") {
     await saveCachedUserRelation({
       key: `${targetUpMid}:${uid}`,
@@ -443,7 +649,8 @@ export async function syncMedalCacheIntoPayload(params: {
   ignoreCache?: boolean;
   onProgress?: (ev: CollectProgressEvent) => void;
   signal?: AbortSignal;
-}): Promise<{ usedMedalCache: boolean }> {
+  onRequestFailure?: BridgeFailureHandler;
+}): Promise<{ usedMedalCache: boolean; skippedCount: number }> {
   const {
     payload,
     candidateUids,
@@ -452,11 +659,12 @@ export async function syncMedalCacheIntoPayload(params: {
     ignoreCache = false,
     onProgress,
     signal,
+    onRequestFailure,
   } = params;
 
   const upMid = payload.detail.upMid;
   if (!upMid || !needMedalCheck || candidateUids.length === 0) {
-    return { usedMedalCache: false };
+    return { usedMedalCache: false, skippedCount: 0 };
   }
 
   const existingClubUsers = payload.dimensions.fansClub?.users ?? [];
@@ -505,6 +713,7 @@ export async function syncMedalCacheIntoPayload(params: {
   }
 
   const bridge = getBiliBridge();
+  let skippedCount = 0;
   if (
     uncachedUids.length > 0 &&
     auth.mode !== "guest" &&
@@ -513,21 +722,29 @@ export async function syncMedalCacheIntoPayload(params: {
     const batch = uncachedUids.slice(0, 500);
     let checked = 0;
     for (const uid of batch) {
-      if (signal?.aborted) break;
+      if (signal?.aborted) throw createFrontendAbortError();
       checked += 1;
-      try {
-        const res = await invokeSignedBridge<{
-          uid: string;
-          hasMedal: boolean;
-          medalLevel: number;
-          medalName: string;
-          medalLighted: boolean;
-          guardLevel: number;
-        }>("fetchUserMedalWall", {
-          uid,
-          targetUpMid: upMid,
-          auth,
-        });
+      const guarded = await callBridgeTaskWithGuard<{
+        uid: string;
+        hasMedal: boolean;
+        medalLevel: number;
+        medalName: string;
+        medalLighted: boolean;
+        guardLevel: number;
+      }>({
+        method: "fetchUserMedalWall",
+        payload: { uid, targetUpMid: upMid, auth },
+        stage: "fansClub",
+        apiLabel: `补查粉丝灯牌（UID ${uid}，第 ${checked}/${batch.length} 位）`,
+        allowSkip: true,
+        onProgress,
+        signal,
+        onRequestFailure,
+      });
+      if (guarded.skipped || !guarded.data) {
+        skippedCount += 1;
+      } else {
+        const res = guarded.data;
         // B 站 MedalWall 对已熄灭灯牌也会返回 is_light=1；
         // 若用户未出现在活跃点亮榜 fansClub 中且非大航海，则可判定为已熄灭状态
         const resolvedLighted =
@@ -562,8 +779,6 @@ export async function syncMedalCacheIntoPayload(params: {
             guardLevel: Math.max(prev?.guardLevel ?? 0, res.guardLevel),
           });
         }
-      } catch {
-        // 单人查询异常忽略
       }
       if (checked % 4 === 0 || checked === batch.length) {
         onProgress?.({
@@ -573,7 +788,9 @@ export async function syncMedalCacheIntoPayload(params: {
           total: batch.length,
         });
       }
-      await sleep(170 + Math.floor(Math.random() * 110));
+      if (checked < batch.length) {
+        await sleepInterruptible(220 + Math.floor(Math.random() * 120), signal);
+      }
     }
   }
 
@@ -590,14 +807,92 @@ export async function syncMedalCacheIntoPayload(params: {
     };
   }
 
-  return { usedMedalCache };
+  return { usedMedalCache, skippedCount };
+}
+
+/** 0 网络请求预估本次前置过滤需要联网扫描的名片与近 5 条动态人数（供大池子开始前弹出风险提示） */
+export async function previewLocalEnrichPlan(params: {
+  candidates: CandidateProfile[];
+  filters: FilterConfig;
+  ignoreCache?: boolean;
+}): Promise<{
+  uncachedCardCount: number;
+  uncachedDynCount: number;
+  cachedHitCount: number;
+  estimatedSeconds: number;
+}> {
+  const { candidates, filters, ignoreCache = false } = params;
+  const needFollowingOrFollower =
+    filters.enableFollowingLimit || filters.enableFollowerLimit;
+  const needLevel = filters.enableMinLevel;
+  const needCardCheck = needFollowingOrFollower || needLevel;
+  const needDynamicsCheck = filters.excludePureLotteryReposts;
+
+  if (!needCardCheck && !needDynamicsCheck) {
+    return {
+      uncachedCardCount: 0,
+      uncachedDynCount: 0,
+      cachedHitCount: 0,
+      estimatedSeconds: 0,
+    };
+  }
+
+  let uncachedCardCount = 0;
+  let uncachedDynCount = 0;
+  let cachedHitCount = 0;
+
+  for (const user of candidates) {
+    if (user.isUpOwnerSelf) continue;
+    if (getFilterExemptionReason(user, filters)) continue;
+
+    if (needCardCheck) {
+      const cachedCard = ignoreCache ? null : await getCachedUserCard(user.uid);
+      const levelNow =
+        user.level !== null ? user.level : (cachedCard?.level ?? null);
+      const followingNow = cachedCard?.following ?? user.following;
+      const followerNow = cachedCard?.follower ?? user.follower;
+      const missingLevel = needLevel && levelNow === null;
+      const missingFollowStat =
+        needFollowingOrFollower &&
+        (followingNow === null || followerNow === null);
+      if (missingLevel || missingFollowStat) {
+        uncachedCardCount += 1;
+      } else if (cachedCard) {
+        cachedHitCount += 1;
+      }
+    }
+
+    if (needDynamicsCheck) {
+      const cachedDyn = ignoreCache
+        ? null
+        : await getCachedUserDynamics(user.uid);
+      if (cachedDyn) {
+        cachedHitCount += 1;
+      } else {
+        uncachedDynCount += 1;
+      }
+    }
+  }
+
+  // 按单线程温和节流 + 每批次冷却停顿估算秒数
+  const cardSec =
+    uncachedCardCount * 0.55 + Math.floor(uncachedCardCount / 50) * 2.5;
+  const dynSec =
+    uncachedDynCount * 0.95 + Math.floor(uncachedDynCount / 30) * 3.5;
+
+  return {
+    uncachedCardCount,
+    uncachedDynCount,
+    cachedHitCount,
+    estimatedSeconds: Math.ceil(cardSec + dynSec),
+  };
 }
 
 /**
  * 按需补齐候选人的过滤字段（LV 等级 / 关注数 / 粉丝数 / 近 5 条动态）：
- * - 命中「过滤免去条件」的候选人直接跳过额外查询；
- * - 仅开启账号等级过滤时，若缓存/评论已提供 level !== null，直接跳过名片接口；
- * - 完整名片与近 5 条动态均 1 小时缓存，重复调整任意门槛 0 请求秒过。
+ * - 命中「过滤免去条件」或 UP 主本人直接跳过额外查询；
+ * - 全程单线程温和节流 + 批次歇息防 412，遇 412 自动冷却重试；
+ * - 任何接口重试后仍失败绝不静默忽略，交由 onRequestFailure 弹窗报错误让用户决策继续或重试。
  */
 export async function enrichCandidatesLocally(params: {
   candidates: CandidateProfile[];
@@ -606,6 +901,7 @@ export async function enrichCandidatesLocally(params: {
   ignoreCache?: boolean;
   onProgress?: (ev: CollectProgressEvent) => void;
   signal?: AbortSignal;
+  onRequestFailure?: BridgeFailureHandler;
 }): Promise<{
   enriched: CandidateProfile[];
   warnings: string[];
@@ -618,6 +914,7 @@ export async function enrichCandidatesLocally(params: {
     ignoreCache = false,
     onProgress,
     signal,
+    onRequestFailure,
   } = params;
   const warnings: string[] = [];
 
@@ -697,40 +994,38 @@ export async function enrichCandidatesLocally(params: {
   }
 
   let finished = 0;
-  let failedCardCount = 0;
-  let failedDynCount = 0;
+  let skippedCardCount = 0;
+  let skippedDynCount = 0;
+  let cautiousMode = false;
 
-  const runWorkerPool = async <T>(
-    items: T[],
-    concurrency: number,
-    worker: (item: T) => Promise<void>,
-  ) => {
-    let cursor = 0;
-    const runners = Array.from(
-      { length: Math.min(concurrency, items.length) },
-      async () => {
-        while (cursor < items.length) {
-          if (signal?.aborted) return;
-          const idx = cursor++;
-          await worker(items[idx]);
-          await sleep(220 + Math.floor(Math.random() * 140));
-        }
-      },
-    );
-    await Promise.all(runners);
-  };
-
+  // 1) 单线程温和节流拉取名片（每 50 人停顿 2.5s 防频控）
   if (cardQueue.length > 0) {
-    await runWorkerPool(cardQueue, 2, async (user) => {
-      try {
-        const res = await invokeSignedBridge<{
-          uid: string;
-          level: number | null;
-          following: number | null;
-          follower: number | null;
-          avatar?: string;
-          uname?: string;
-        }>("fetchUserCard", { uid: user.uid, auth });
+    for (let i = 0; i < cardQueue.length; i++) {
+      if (signal?.aborted) throw createFrontendAbortError();
+      const user = cardQueue[i];
+      const guarded = await callBridgeTaskWithGuard<{
+        uid: string;
+        level: number | null;
+        following: number | null;
+        follower: number | null;
+        avatar?: string;
+        uname?: string;
+      }>({
+        method: "fetchUserCard",
+        payload: { uid: user.uid, auth },
+        stage: "local-enrich",
+        apiLabel: `查询用户名片（${user.uname} / UID ${user.uid}）`,
+        allowSkip: true,
+        onProgress,
+        signal,
+        onRequestFailure,
+      });
+      if (guarded.hit412) cautiousMode = true;
+
+      if (guarded.skipped || !guarded.data) {
+        skippedCardCount += 1;
+      } else {
+        const res = guarded.data;
         if (res.level !== null) user.level = res.level;
         if (!user.avatar && res.avatar) user.avatar = res.avatar;
         if ((!user.uname || user.uname.startsWith("UID_")) && res.uname) {
@@ -743,27 +1038,62 @@ export async function enrichCandidatesLocally(params: {
           level: res.level ?? user.level,
           fetchedAt: Date.now(),
         });
-      } catch {
-        failedCardCount += 1;
-      } finally {
-        finished += 1;
-        onProgress?.({
-          stage: "local-enrich",
-          message: `正在查询用户名片与等级（${finished}/${totalTasks}）`,
-          current: finished,
-          total: totalTasks,
-        });
       }
-    });
+
+      finished += 1;
+      onProgress?.({
+        stage: "local-enrich",
+        message: `正在查询用户名片与等级（${finished}/${totalTasks}）`,
+        current: finished,
+        total: totalTasks,
+      });
+
+      if (i < cardQueue.length - 1) {
+        const batchInterval = cautiousMode ? 30 : 50;
+        if ((i + 1) % batchInterval === 0) {
+          const restMs = cautiousMode ? 4500 : 2500;
+          await sleepCountdownProgress(restMs, {
+            stage: "local-enrich",
+            signal,
+            onProgress,
+            buildMessage: (sec) =>
+              `已连续查询 ${i + 1} 位用户名片，防风控短暂停顿 ${sec}s...（总进度 ${finished}/${totalTasks}）`,
+          });
+        } else {
+          const baseDelay = cautiousMode ? 650 : 320;
+          await sleepInterruptible(
+            baseDelay + Math.floor(Math.random() * 180),
+            signal,
+          );
+        }
+      }
+    }
   }
 
+  // 2) 单线程温和节流拉取用户近 5 条动态（feed/space 极易 412，每 30 人自动停顿 3.5s）
   if (dynamicsQueue.length > 0) {
-    await runWorkerPool(dynamicsQueue, 2, async (user) => {
-      try {
-        const res = await invokeSignedBridge<{
-          uid: string;
-          items: UserRecentDynamicItem[];
-        }>("fetchUserRecentDynamics", { uid: user.uid, auth });
+    for (let i = 0; i < dynamicsQueue.length; i++) {
+      if (signal?.aborted) throw createFrontendAbortError();
+      const user = dynamicsQueue[i];
+      const guarded = await callBridgeTaskWithGuard<{
+        uid: string;
+        items: UserRecentDynamicItem[];
+      }>({
+        method: "fetchUserRecentDynamics",
+        payload: { uid: user.uid, auth },
+        stage: "local-enrich",
+        apiLabel: `扫描近 5 条动态（${user.uname} / UID ${user.uid}）`,
+        allowSkip: true,
+        onProgress,
+        signal,
+        onRequestFailure,
+      });
+      if (guarded.hit412) cautiousMode = true;
+
+      if (guarded.skipped || !guarded.data) {
+        skippedDynCount += 1;
+      } else {
+        const res = guarded.data;
         user.recentDynamics = res.items;
         user.isAllLotteryRepost = isPureLotteryAccount(res.items);
         await saveCachedUserDynamics({
@@ -771,28 +1101,46 @@ export async function enrichCandidatesLocally(params: {
           items: res.items,
           fetchedAt: Date.now(),
         });
-      } catch {
-        failedDynCount += 1;
-      } finally {
-        finished += 1;
-        onProgress?.({
-          stage: "local-enrich",
-          message: `正在扫描用户近 5 条动态（${finished}/${totalTasks}）`,
-          current: finished,
-          total: totalTasks,
-        });
       }
-    });
+
+      finished += 1;
+      onProgress?.({
+        stage: "local-enrich",
+        message: `正在扫描用户近 5 条动态（${finished}/${totalTasks}${cautiousMode ? " · 412 降速保护中" : ""}）`,
+        current: finished,
+        total: totalTasks,
+      });
+
+      if (i < dynamicsQueue.length - 1) {
+        const batchInterval = cautiousMode ? 20 : 30;
+        if ((i + 1) % batchInterval === 0) {
+          const restMs = cautiousMode ? 5500 : 3500;
+          await sleepCountdownProgress(restMs, {
+            stage: "local-enrich",
+            signal,
+            onProgress,
+            buildMessage: (sec) =>
+              `已连续扫描 ${i + 1} 位用户动态，防 B 站 412 冷却停顿 ${sec}s...（总进度 ${finished}/${totalTasks}）`,
+          });
+        } else {
+          const baseDelay = cautiousMode ? 1100 : 560;
+          await sleepInterruptible(
+            baseDelay + Math.floor(Math.random() * 290),
+            signal,
+          );
+        }
+      }
+    }
   }
 
-  if (failedCardCount > 0) {
+  if (skippedCardCount > 0) {
     warnings.push(
-      `用户名片查询有 ${failedCardCount} 人因网络或频控未能拉取，为防误杀已默认保留。`,
+      `用户名片查询中有 ${skippedCardCount} 人因接口失败已由你选择跳过继续（为防误杀已默认保留）。`,
     );
   }
-  if (failedDynCount > 0) {
+  if (skippedDynCount > 0) {
     warnings.push(
-      `用户近 5 条动态扫描有 ${failedDynCount} 人未能拉取（可能触发临时风控），为防误杀已默认保留。`,
+      `用户近 5 条动态扫描中有 ${skippedDynCount} 人因接口失败已由你选择跳过继续（为防误杀已默认保留）。`,
     );
   }
 
