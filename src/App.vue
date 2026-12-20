@@ -594,7 +594,8 @@ let debugLogSeq = 0;
 const debugLogs = ref<DebugLogEntry[]>([]);
 const debugLogFilter = ref<"all" | "flow" | "api" | "issues">("all");
 const debugLogAutoScroll = ref(true);
-const debugLogCollapsed = ref(false);
+// 默认折叠，需要排查问题时再点击右上角展开
+const debugLogCollapsed = ref(true);
 const debugLogCopied = ref(false);
 const debugLogScrollEl = ref<HTMLElement | null>(null);
 
@@ -624,6 +625,15 @@ const appendDebugLog = (ev: BridgeLogEvent) => {
     });
   }
 };
+
+// 展开时若开启自动滚底，立即定位到最新日志（折叠期间 v-show 隐藏，scrollHeight 无效）
+watch(debugLogCollapsed, (collapsed) => {
+  if (collapsed || !debugLogAutoScroll.value) return;
+  void nextTick(() => {
+    const el = debugLogScrollEl.value;
+    if (el) el.scrollTop = el.scrollHeight;
+  });
+});
 
 const debugLogIssueCount = computed(
   () =>
