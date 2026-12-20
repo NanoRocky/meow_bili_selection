@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         猫猫小破站抽选助手 · 安全签名桥接脚本
 // @namespace    https://biliselection.nanorocky.top/
-// @version      1.10
+// @version      1.11
 // @description  严格绑定 biliselection.nanorocky.top，采用 ECDSA P-256 非对称验签 + 1 秒混淆时间戳 + 一次性 Nonce 防重放保护；全量直连 B 站接口（支持动态 / 视频 / 全局抽选与无感浏览器登录态），零后端、Cookie 永不外传
 // @author       NanoRocky
 // @license      AGPL-3.0-only
@@ -15,6 +15,7 @@
 // @match        https://biliselection.nanorocky.top/*
 // @connect      api.bilibili.com
 // @connect      api.live.bilibili.com
+// @connect      api.vc.bilibili.com
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
 // @run-at       document-start
@@ -56,6 +57,17 @@
   const FAST_RELATION_BATCH_SIZE = 20;
   const FAST_RELATION_VERIFY_CAP = 10000;
   const LOCAL_MEDAL_WALL_VERIFY_CAP = 500;
+  const BATCH_LEVEL_SIZE = 50;
+
+  // B 站真实 PC Web 端页面位点编号（SPM web_location）与特性开关，使请求特征对齐真实浏览器
+  const WEB_LOCATION_OPUS = "333.1369";
+  const WEB_LOCATION_VIDEO = "333.788";
+  const WEB_LOCATION_SPACE = "333.1387";
+  const WEB_LOCATION_MSGFEED = "333.40164";
+  const DYNAMIC_DETAIL_FEATURES =
+    "itemOpusStyle,opusBigCover,onlyfansVote,endFooterHidden,decorationCard,onlyfansAssetsV2,ugcDelete,onlyfansQaCard,editable,opusPrivateVisible,avatarAutoTheme";
+  const SPACE_FEED_FEATURES =
+    "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote,forwardListHidden,decorationCard,commentsNewVersion,onlyfansAssetsV2,ugcDelete,onlyfansQaCard,avatarAutoTheme";
 
   function isAllowedOrigin(origin) {
     if (origin === ALLOWED_PROD_ORIGIN) return true;
@@ -507,7 +519,10 @@
     if (url.includes("/x/space/wbi/acc/relation")) return "核验精准关注关系";
     if (url.includes("/x/relation/fans")) return "拉取 UP 主粉丝列表";
     if (url.includes("/x/relation/followings")) return "核验候选人公开关注列表";
+    if (url.includes("/account/v1/user/cards")) return "批量查询用户等级";
     if (url.includes("/x/web-interface/card")) return "查询用户名片与等级";
+    if (url.includes("/x/space/wbi/acc/info")) return "查询用户空间等级信息";
+    if (url.includes("/x/relation/stat")) return "查询用户关注与粉丝数";
     if (url.includes("/x/web-interface/nav")) return "校验登录态与 WBI 密钥";
     if (url.includes("getRoomInfoOld") || url.includes("Master/info"))
       return "查询直播间信息";
@@ -544,7 +559,14 @@
   async function rawGmGetJson(url, options = {}) {
     const auth = normalizeAuth(options.auth);
     const referer = options.referer || "https://www.bilibili.com/";
-    const origin = options.origin || "https://www.bilibili.com";
+    let origin = options.origin;
+    if (!origin) {
+      try {
+        origin = new URL(referer).origin;
+      } catch {
+        origin = "https://www.bilibili.com";
+      }
+    }
     const useGuestBuvid = options.useGuestBuvid !== false;
     const isAborted = options.isAborted;
 
@@ -613,6 +635,7 @@
           Referer: referer,
           Origin: origin,
           Accept: "application/json, text/plain, */*",
+          "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         },
         onload: (res) => {
           if (res.status < 200 || res.status >= 300) {
@@ -861,8 +884,8 @@
     );
   }
 
-  async function ensureGuestBuvid3() {
-    if (cachedBuvid3) return cachedBuvid3;
+  async function ensureGuestBuvid3(forceRefresh = false) {
+    if (!forceRefresh && cachedBuvid3) return cachedBuvid3;
     try {
       const res = await rawGmGetJson(
         "https://api.bilibili.com/x/frontend/finger/spi",
@@ -876,21 +899,23 @@
     } catch {
       // 游客 buvid3 获取失败不影响主流程
     }
-    return "";
+    return cachedBuvid3 || "";
   }
 
-  async function ensureWbiMixinKey(auth, forceRefresh = false, callbacks) {
+  async function ensureWbiMixinKey(_auth, forceRefresh = false, callbacks) {
     const now = Date.now();
     if (!forceRefresh && cachedWbi && now - cachedWbi.fetchedAt < 30 * 60_000) {
       return cachedWbi.mixinKey;
     }
+    // 实测 /x/web-interface/nav 在无 Cookie 游客态即可完整返回 32 位 WBI 密钥，无需消耗登录态额度
     const nav = await gmGetJson(
       "https://api.bilibili.com/x/web-interface/nav",
       {
-        auth,
+        auth: { mode: "guest" },
         callbacks,
         apiLabel: "获取 WBI 签名密钥",
         allowSkip: false,
+        expectedCodes: [0, -101],
       },
     );
     const imgUrl = nav?.data?.wbi_img?.img_url || "";
@@ -981,7 +1006,7 @@
         {
           auth: { mode: "guest" },
           referer: `https://space.bilibili.com/${upMid}/`,
-          origin: "https://live.bilibili.com",
+          origin: "https://space.bilibili.com",
           useGuestBuvid: false,
           silentHelper: true,
         },
@@ -1037,18 +1062,21 @@
     return raw === true || Number(raw) === 1;
   }
 
-  /** 通用评论拉取（动态与视频通用，按 oid + type 区分） */
+  /** 通用评论拉取（动态与视频通用，按 oid + type 区分，自动对齐真实页面 web_location） */
   async function fetchCommentsShared({
     oid,
     type,
     upMid,
     referer,
+    webLocation,
     totalHint,
     auth,
     callbacks,
     onProgress,
     assertNotAborted,
   }) {
+    const resolvedWebLocation =
+      webLocation || (Number(type) === 1 ? WEB_LOCATION_VIDEO : WEB_LOCATION_OPUS);
     const userMap = new Map();
     let nextOffset = "";
     let page = 0;
@@ -1066,7 +1094,8 @@
           type,
           mode: 2,
           plat: 1,
-          web_location: 1315875,
+          seek_rpid: "",
+          web_location: resolvedWebLocation,
           pagination_str: JSON.stringify({ offset: nextOffset }),
         },
         {
@@ -1186,7 +1215,10 @@
       while (fPage < MAX_PAGES_PER_DIM) {
         assertNotAborted();
         fPage += 1;
-        const query = new URLSearchParams({ id: dynamicId });
+        const query = new URLSearchParams({
+          id: dynamicId,
+          web_location: WEB_LOCATION_OPUS,
+        });
         if (fOffset) query.set("offset", fOffset);
         const allowFastFallback = fPage === 1 && !isSupplement;
         const env = await gmGetJson(
@@ -1315,7 +1347,10 @@
       while (page < MAX_PAGES_PER_DIM) {
         assertNotAborted();
         page += 1;
-        const query = new URLSearchParams({ id: dynamicId });
+        const query = new URLSearchParams({
+          id: dynamicId,
+          web_location: WEB_LOCATION_OPUS,
+        });
         if (offset) query.set("offset", offset);
         const env = await gmGetJson(
           `https://api.bilibili.com/x/polymer/web-dynamic/v1/detail/reaction?${query.toString()}`,
@@ -1515,11 +1550,13 @@
         ruid: upMid,
         page: String(page),
         page_size: "29",
+        typ: "0",
       });
+      // 实测大航海舰长榜全分页不依赖登录态且无截断，统一走无 Cookie 游客态保护账号安全
       const env = await gmGetJson(
         `https://api.live.bilibili.com/xlive/app-room/v2/guardTab/topListNew?${query.toString()}`,
         {
-          auth,
+          auth: { mode: "guest" },
           callbacks,
           referer: `https://live.bilibili.com/${roomId}`,
           origin: "https://live.bilibili.com",
@@ -1619,10 +1656,11 @@
         page: String(page),
         page_size: "30",
       });
+      // 实测直播间粉丝团活跃榜全分页不依赖登录态且无截断，统一走无 Cookie 游客态
       const env = await gmGetJson(
         `https://api.live.bilibili.com/xlive/general-interface/v1/rank/getFansMembersRank?${query.toString()}`,
         {
-          auth,
+          auth: { mode: "guest" },
           callbacks,
           referer: roomId
             ? `https://live.bilibili.com/${roomId}`
@@ -1851,7 +1889,7 @@
       assertNotAborted();
       const batch = unchecked.slice(i, i + FAST_RELATION_BATCH_SIZE);
       const env = await gmGetJson(
-        `https://api.bilibili.com/x/relation/interrelations?fids=${batch.join(",")}`,
+        `https://api.bilibili.com/x/relation/interrelations?fids=${batch.join(",")}&web_location=${WEB_LOCATION_SPACE}`,
         {
           auth,
           callbacks,
@@ -1920,7 +1958,7 @@
         let resolvedMtime = item.fallbackMtime;
         const relEnv = await gmGetWbiJson(
           "https://api.bilibili.com/x/space/wbi/acc/relation",
-          { mid: item.uid },
+          { mid: item.uid, web_location: WEB_LOCATION_SPACE },
           {
             auth,
             callbacks,
@@ -1977,7 +2015,7 @@
         fDone += 1;
         const relEnv = await gmGetWbiJson(
           "https://api.bilibili.com/x/space/wbi/acc/relation",
-          { mid: uid },
+          { mid: uid, web_location: WEB_LOCATION_SPACE },
           {
             auth,
             callbacks,
@@ -2099,6 +2137,8 @@
         pn: String(pn),
         ps: "50",
         order: "desc",
+        gaia_source: "main_web",
+        web_location: WEB_LOCATION_SPACE,
       });
       const env = await gmGetJson(
         `https://api.bilibili.com/x/relation/fans?${query.toString()}`,
@@ -2174,7 +2214,7 @@
         checked += 1;
         const relEnv = await gmGetWbiJson(
           "https://api.bilibili.com/x/space/wbi/acc/relation",
-          { mid: uid },
+          { mid: uid, web_location: WEB_LOCATION_SPACE },
           {
             auth,
             callbacks,
@@ -2289,22 +2329,42 @@
       total: 1,
     });
 
-    const detailEnv = await gmGetWbiJson(
+    // 实测公开动态详情不依赖登录态，优先走无 Cookie 游客态；仅当非公开/需登录可见时再用登录态兜底
+    const detailParams = {
+      id: opusId,
+      timezone_offset: -480,
+      platform: "web",
+      gaia_source: "main_web",
+      features: DYNAMIC_DETAIL_FEATURES,
+      web_location: WEB_LOCATION_OPUS,
+    };
+    let detailEnv = await gmGetWbiJson(
       "https://api.bilibili.com/x/polymer/web-dynamic/v1/detail",
+      detailParams,
       {
-        id: opusId,
-        timezone_offset: -480,
-        features: "itemOpusStyle,opusBigCover",
-      },
-      {
-        auth,
+        auth: { mode: "guest" },
         callbacks,
         referer: `https://www.bilibili.com/opus/${opusId}`,
         stage: "detail",
         apiLabel: `获取动态 ${opusId} 详情`,
         allowSkip: false,
+        ...(auth.mode !== "guest" ? { expectedCodes: [0, -101, 4101131, 4101105] } : {}),
       },
     );
+    if (detailEnv?.code !== 0 && auth.mode !== "guest") {
+      detailEnv = await gmGetWbiJson(
+        "https://api.bilibili.com/x/polymer/web-dynamic/v1/detail",
+        detailParams,
+        {
+          auth,
+          callbacks,
+          referer: `https://www.bilibili.com/opus/${opusId}`,
+          stage: "detail",
+          apiLabel: `获取动态 ${opusId} 详情（登录态兜底）`,
+          allowSkip: false,
+        },
+      );
+    }
 
     if (detailEnv?.code !== 0) {
       throw new Error(
@@ -2355,6 +2415,7 @@
         type: detail.commentType,
         upMid: detail.upMid,
         referer: `https://www.bilibili.com/opus/${opusId}`,
+        webLocation: WEB_LOCATION_OPUS,
         totalHint: detail.stats.commentCount,
         auth,
         callbacks,
@@ -2505,10 +2566,12 @@
       const env = await gmGetWbiJson(
         "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space",
         {
+          offset: offset || "",
           host_mid: upMid,
           timezone_offset: -480,
-          features: "itemOpusStyle",
-          ...(offset ? { offset } : {}),
+          platform: "web",
+          features: SPACE_FEED_FEATURES,
+          web_location: WEB_LOCATION_SPACE,
         },
         {
           auth,
@@ -2660,6 +2723,7 @@
         platform: "web",
         mobi_app: "web",
         build: "0",
+        web_location: WEB_LOCATION_MSGFEED,
       });
       if (cursorId) query.set("id", cursorId);
       if (cursorTime) query.set("like_time", cursorTime);
@@ -2739,6 +2803,7 @@
           pn: String(pn),
           platform: "web",
           mobi_app: "web",
+          web_location: WEB_LOCATION_MSGFEED,
         });
         if (lastMid) query.set("last_mid", lastMid);
         const env = await gmGetJson(
@@ -2817,13 +2882,16 @@
       total: 1,
     });
 
-    const viewQuery = bvid
-      ? `bvid=${encodeURIComponent(bvid)}`
-      : `aid=${encodeURIComponent(aidInput)}`;
-    const viewEnv = await gmGetJson(
+    const viewQuery = `${
+      bvid
+        ? `bvid=${encodeURIComponent(bvid)}`
+        : `aid=${encodeURIComponent(aidInput)}`
+    }&web_location=${WEB_LOCATION_VIDEO}`;
+    // 实测公开视频详情不依赖登录态，优先走无 Cookie 游客态；仅当需登录可见稿件时再兜底登录态
+    let viewEnv = await gmGetJson(
       `https://api.bilibili.com/x/web-interface/view?${viewQuery}`,
       {
-        auth,
+        auth: { mode: "guest" },
         callbacks,
         referer: bvid
           ? `https://www.bilibili.com/video/${bvid}`
@@ -2831,8 +2899,24 @@
         stage: "detail",
         apiLabel: `获取视频 ${bvid || `av${aidInput}`} 信息`,
         allowSkip: false,
+        ...(auth.mode !== "guest" ? { expectedCodes: [0, -101, 62002, 62004] } : {}),
       },
     );
+    if ((viewEnv?.code !== 0 || !viewEnv?.data?.aid) && auth.mode !== "guest") {
+      viewEnv = await gmGetJson(
+        `https://api.bilibili.com/x/web-interface/view?${viewQuery}`,
+        {
+          auth,
+          callbacks,
+          referer: bvid
+            ? `https://www.bilibili.com/video/${bvid}`
+            : `https://www.bilibili.com/video/av${aidInput}`,
+          stage: "detail",
+          apiLabel: `获取视频 ${bvid || `av${aidInput}`} 信息（登录态兜底）`,
+          allowSkip: false,
+        },
+      );
+    }
 
     if (viewEnv?.code !== 0 || !viewEnv?.data?.aid) {
       throw new Error(
@@ -2908,6 +2992,7 @@
         type: 1,
         upMid,
         referer: `https://www.bilibili.com/video/${resolvedBvid}`,
+        webLocation: WEB_LOCATION_VIDEO,
         totalHint: detail.stats.commentCount,
         auth,
         callbacks,
@@ -3152,13 +3237,14 @@
     });
 
     const cardEnv = await gmGetJson(
-      `https://api.bilibili.com/x/web-interface/card?mid=${encodeURIComponent(upMid)}&photo=false`,
+      `https://api.bilibili.com/x/web-interface/card?mid=${encodeURIComponent(upMid)}&photo=false&web_location=${WEB_LOCATION_SPACE}`,
       {
-        auth,
+        auth: { mode: "guest" },
         callbacks,
         referer: `https://space.bilibili.com/${upMid}`,
         stage: "detail",
         apiLabel: `读取当前登录账号信息（UID ${upMid}）`,
+        expectedCodes: [0, -352],
       },
     );
     const card = cardEnv?.code === 0 ? cardEnv?.data?.card || {} : {};
@@ -3292,20 +3378,110 @@
     };
   }
 
-  /** 过滤富化：拉取用户名片（LV 等级 / 关注数 / 粉丝数） */
+  /**
+   * 过滤富化（极速批量等级通道）：
+   * 调用 api.vc.bilibili.com/account/v1/user/cards?uids=... 按 50 人/批一次性查询用户等级、昵称与头像。
+   * 仅在登录态可用；若未登录或接口返回 -101，则通知前端无感降级到免 Cookie 名片单查。
+   */
+  async function fetchUserLevelsBatch(params, callbacks) {
+    const auth = normalizeAuth(params?.auth);
+    const rawUids = Array.isArray(params?.uids) ? params.uids : [];
+    const uniqueUids = [];
+    const seen = new Set();
+    for (const raw of rawUids) {
+      const clean = String(raw || "").trim();
+      if (!/^\d+$/.test(clean) || seen.has(clean)) continue;
+      seen.add(clean);
+      uniqueUids.push(clean);
+    }
+
+    if (uniqueUids.length === 0) {
+      return { items: [], skippedUids: [], requiresGuestFallback: false };
+    }
+    if (auth.mode === "guest") {
+      return { items: [], skippedUids: [], requiresGuestFallback: true };
+    }
+
+    const onProgress = callbacks?.onProgress;
+    const assertNotAborted = makeAbortGuard(callbacks?.isAborted);
+    const items = [];
+    const skippedUids = [];
+    const totalBatches = Math.ceil(uniqueUids.length / BATCH_LEVEL_SIZE);
+    let processed = 0;
+
+    for (let i = 0; i < uniqueUids.length; i += BATCH_LEVEL_SIZE) {
+      assertNotAborted();
+      const batch = uniqueUids.slice(i, i + BATCH_LEVEL_SIZE);
+      const batchNo = Math.floor(i / BATCH_LEVEL_SIZE) + 1;
+      const env = await gmGetJson(
+        `https://api.vc.bilibili.com/account/v1/user/cards?uids=${batch.join(",")}`,
+        {
+          auth,
+          callbacks,
+          referer: "https://www.bilibili.com/",
+          origin: "https://www.bilibili.com",
+          stage: "local-enrich",
+          apiLabel: `批量查询用户等级（第 ${batchNo}/${totalBatches} 批，共 ${batch.length} 人）`,
+          expectedCodes: [0, -101],
+        },
+      );
+
+      if (env?.__meowSkipped) {
+        skippedUids.push(...batch);
+      } else if (env?.code === -101) {
+        return { items, skippedUids, requiresGuestFallback: true };
+      } else if (env?.code === 0 && Array.isArray(env.data)) {
+        for (const rec of env.data) {
+          const uid = String(rec?.mid || "").trim();
+          if (!uid) continue;
+          const lv = Number(rec?.level ?? -1);
+          items.push({
+            uid,
+            level: Number.isFinite(lv) && lv >= 0 ? lv : null,
+            avatar: normalizeAvatarUrl(rec?.face || ""),
+            uname: String(rec?.name || ""),
+          });
+        }
+      }
+
+      processed += batch.length;
+      onProgress?.({
+        stage: "local-enrich",
+        message: `正在批量查询用户等级（${processed}/${uniqueUids.length}，第 ${batchNo}/${totalBatches} 批）`,
+        current: processed,
+        total: uniqueUids.length,
+      });
+
+      if (i + BATCH_LEVEL_SIZE < uniqueUids.length) {
+        await sleepWithJitter(260);
+      }
+    }
+
+    return { items, skippedUids, requiresGuestFallback: false };
+  }
+
+  /**
+   * 过滤富化：拉取用户名片（LV 等级 / 关注数 / 粉丝数）
+   * - 默认不携带登录 Cookie（游客态 + buvid3），避免消耗并触发账号级 -352 风控；
+   * - 若命中 -352，自动刷新游客 buvid3 重试一次；
+   * - 若仍命中 -352，自动降级到备用双接口（space/wbi/acc/info + relation/stat）补齐，依然具备完整重试与失败弹窗决策。
+   */
   async function fetchUserCard(params, callbacks) {
     const cleanUid = String(params?.uid || "").trim();
     if (!/^\d+$/.test(cleanUid)) throw new Error("非法 UID");
-    const json = await gmGetJson(
-      `https://api.bilibili.com/x/web-interface/card?mid=${cleanUid}&photo=false`,
-      {
-        auth: params?.auth,
-        callbacks,
-        referer: `https://space.bilibili.com/${cleanUid}`,
-        stage: "local-enrich",
-        apiLabel: `查询用户名片与等级（UID ${cleanUid}）`,
-      },
-    );
+
+    const guestAuth = { mode: "guest" };
+    const cardUrl = `https://api.bilibili.com/x/web-interface/card?mid=${cleanUid}&photo=false&web_location=${WEB_LOCATION_SPACE}`;
+
+    let json = await gmGetJson(cardUrl, {
+      auth: guestAuth,
+      callbacks,
+      referer: `https://space.bilibili.com/${cleanUid}`,
+      stage: "local-enrich",
+      apiLabel: `查询用户名片与等级（UID ${cleanUid}）`,
+      expectedCodes: [0, -352],
+    });
+
     if (json?.__meowSkipped) {
       return {
         uid: cleanUid,
@@ -3316,6 +3492,96 @@
         skipReason: json.message,
       };
     }
+
+    // 游客态命中 -352 时，先轮换全新游客 buvid3 重试一次
+    if (json?.code === -352) {
+      await ensureGuestBuvid3(true);
+      json = await gmGetJson(cardUrl, {
+        auth: guestAuth,
+        callbacks,
+        referer: `https://space.bilibili.com/${cleanUid}`,
+        stage: "local-enrich",
+        apiLabel: `轮换游客会话重查名片（UID ${cleanUid}）`,
+        expectedCodes: [0, -352],
+      });
+      if (json?.__meowSkipped) {
+        return {
+          uid: cleanUid,
+          level: null,
+          following: null,
+          follower: null,
+          skipped: true,
+          skipReason: json.message,
+        };
+      }
+    }
+
+    // 若 /card 仍返回 -352，自动切换至已验证可用的备用双接口：relation/stat（关注/粉丝数）+ space/wbi/acc/info（等级）
+    if (json?.code === -352) {
+      const statEnv = await gmGetJson(
+        `https://api.bilibili.com/x/relation/stat?vmid=${cleanUid}&web_location=${WEB_LOCATION_SPACE}`,
+        {
+          auth: guestAuth,
+          callbacks,
+          referer: `https://space.bilibili.com/${cleanUid}`,
+          stage: "local-enrich",
+          apiLabel: `备用接口查询关注与粉丝数（UID ${cleanUid}）`,
+        },
+      );
+      if (statEnv?.__meowSkipped) {
+        return {
+          uid: cleanUid,
+          level: null,
+          following: null,
+          follower: null,
+          skipped: true,
+          skipReason: statEnv.message,
+        };
+      }
+
+      const infoEnv = await gmGetWbiJson(
+        "https://api.bilibili.com/x/space/wbi/acc/info",
+        {
+          mid: cleanUid,
+          token: "",
+          platform: "web",
+          web_location: WEB_LOCATION_SPACE,
+        },
+        {
+          auth: params?.auth,
+          callbacks,
+          referer: `https://space.bilibili.com/${cleanUid}`,
+          stage: "local-enrich",
+          apiLabel: `备用接口查询用户等级（UID ${cleanUid}）`,
+        },
+      );
+      if (infoEnv?.__meowSkipped) {
+        return {
+          uid: cleanUid,
+          level: null,
+          following: null,
+          follower: null,
+          skipped: true,
+          skipReason: infoEnv.message,
+        };
+      }
+
+      const infoData = infoEnv?.code === 0 ? infoEnv.data || {} : {};
+      const statData = statEnv?.code === 0 ? statEnv.data || {} : {};
+      const level = Number(infoData?.level ?? -1);
+      const following = Number(statData?.following ?? -1);
+      const follower = Number(statData?.follower ?? -1);
+      return {
+        uid: cleanUid,
+        level: Number.isFinite(level) && level >= 0 ? level : null,
+        following:
+          Number.isFinite(following) && following >= 0 ? following : null,
+        follower: Number.isFinite(follower) && follower >= 0 ? follower : null,
+        avatar: normalizeAvatarUrl(infoData?.face || ""),
+        uname: String(infoData?.name || ""),
+      };
+    }
+
     if (json?.code !== 0) {
       throw new Error(`名片查询失败 (code=${json?.code ?? "?"})`);
     }
@@ -3340,9 +3606,12 @@
     const json = await gmGetWbiJson(
       "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space",
       {
+        offset: "",
         host_mid: cleanUid,
         timezone_offset: -480,
-        features: "itemOpusStyle",
+        platform: "web",
+        features: SPACE_FEED_FEATURES,
+        web_location: WEB_LOCATION_SPACE,
       },
       {
         auth: params?.auth,
@@ -3411,7 +3680,7 @@
     let seenCount = 0;
     for (let pn = 1; pn <= 5; pn++) {
       const json = await gmGetJson(
-        `https://api.bilibili.com/x/relation/followings?vmid=${cleanUid}&pn=${pn}&ps=50&order=desc`,
+        `https://api.bilibili.com/x/relation/followings?vmid=${cleanUid}&pn=${pn}&ps=50&order=desc&gaia_source=main_web&web_location=${WEB_LOCATION_SPACE}`,
         {
           auth: params?.auth,
           callbacks,
@@ -3548,6 +3817,7 @@
     collectDynamic: (payload, cbs) => collectDynamicLocally(payload, cbs),
     collectVideo: (payload, cbs) => collectVideoLocally(payload, cbs),
     collectGlobal: (payload, cbs) => collectGlobalLocally(payload, cbs),
+    fetchUserLevelsBatch: (payload, cbs) => fetchUserLevelsBatch(payload, cbs),
     fetchUserCard: (payload, cbs) => fetchUserCard(payload, cbs),
     fetchUserMedalWall: (payload, cbs) => fetchUserMedalWall(payload, cbs),
     fetchUserRecentDynamics: (payload, cbs) =>

@@ -330,6 +330,17 @@ export function supportsFastFollowerBatch(
   );
 }
 
+/** 检测已安装桥接是否支持 50 人/批用户等级极速通道 (v1.11+) */
+export function supportsBatchUserLevels(
+  bridge: MeowBiliBridge | null,
+): boolean {
+  return Boolean(
+    isBridgeV3Ready(bridge) &&
+    Array.isArray(bridge?.capabilities) &&
+    bridge!.capabilities!.includes("fetchUserLevelsBatch"),
+  );
+}
+
 /** 模式 1：动态抽选采集 */
 export async function collectDynamicViaBridge(params: {
   opusId: string;
@@ -810,23 +821,74 @@ export async function syncMedalCacheIntoPayload(params: {
   return { usedMedalCache, skippedCount };
 }
 
+/** 判断候选人是否已因等级 / 关注数 / 粉丝数条件确定淘汰（用于跳过无意义的近 5 条动态扫描） */
+function isAlreadyDisqualifiedByCardFilters(
+  user: CandidateProfile,
+  filters: FilterConfig,
+): boolean {
+  if (user.isUpOwnerSelf) return false;
+  if (getFilterExemptionReason(user, filters)) return false;
+
+  if (
+    filters.enableMinLevel &&
+    user.level !== null &&
+    user.level < filters.minLevel
+  ) {
+    return true;
+  }
+
+  if (filters.enableFollowingLimit && user.following !== null) {
+    if (
+      filters.minFollowing !== null &&
+      user.following < filters.minFollowing
+    ) {
+      return true;
+    }
+    if (
+      filters.maxFollowing !== null &&
+      user.following > filters.maxFollowing
+    ) {
+      return true;
+    }
+  }
+
+  if (filters.enableFollowerLimit && user.follower !== null) {
+    if (filters.minFollower !== null && user.follower < filters.minFollower) {
+      return true;
+    }
+    if (filters.maxFollower !== null && user.follower > filters.maxFollower) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /** 0 网络请求预估本次前置过滤需要联网扫描的名片与近 5 条动态人数（供大池子开始前弹出风险提示） */
 export async function previewLocalEnrichPlan(params: {
   candidates: CandidateProfile[];
   filters: FilterConfig;
+  auth?: LocalAuthConfig;
   ignoreCache?: boolean;
 }): Promise<{
   uncachedCardCount: number;
   uncachedDynCount: number;
   cachedHitCount: number;
   estimatedSeconds: number;
+  cardBatchMode: boolean;
 }> {
-  const { candidates, filters, ignoreCache = false } = params;
+  const { candidates, filters, auth, ignoreCache = false } = params;
   const needFollowingOrFollower =
     filters.enableFollowingLimit || filters.enableFollowerLimit;
   const needLevel = filters.enableMinLevel;
   const needCardCheck = needFollowingOrFollower || needLevel;
   const needDynamicsCheck = filters.excludePureLotteryReposts;
+  const cardBatchMode = Boolean(
+    needLevel &&
+    !needFollowingOrFollower &&
+    auth?.mode !== "guest" &&
+    supportsBatchUserLevels(getBiliBridge()),
+  );
 
   if (!needCardCheck && !needDynamicsCheck) {
     return {
@@ -834,6 +896,7 @@ export async function previewLocalEnrichPlan(params: {
       uncachedDynCount: 0,
       cachedHitCount: 0,
       estimatedSeconds: 0,
+      cardBatchMode,
     };
   }
 
@@ -845,8 +908,10 @@ export async function previewLocalEnrichPlan(params: {
     if (user.isUpOwnerSelf) continue;
     if (getFilterExemptionReason(user, filters)) continue;
 
+    let cachedCardSnapshot = null;
     if (needCardCheck) {
       const cachedCard = ignoreCache ? null : await getCachedUserCard(user.uid);
+      cachedCardSnapshot = cachedCard;
       const levelNow =
         user.level !== null ? user.level : (cachedCard?.level ?? null);
       const followingNow = cachedCard?.following ?? user.following;
@@ -863,6 +928,18 @@ export async function previewLocalEnrichPlan(params: {
     }
 
     if (needDynamicsCheck) {
+      // 若已知缓存名片就已不达标，动态也无需再扫
+      const probeUser: CandidateProfile = cachedCardSnapshot
+        ? {
+            ...user,
+            level: user.level ?? cachedCardSnapshot.level,
+            following: cachedCardSnapshot.following ?? user.following,
+            follower: cachedCardSnapshot.follower ?? user.follower,
+          }
+        : user;
+      if (isAlreadyDisqualifiedByCardFilters(probeUser, filters)) {
+        continue;
+      }
       const cachedDyn = ignoreCache
         ? null
         : await getCachedUserDynamics(user.uid);
@@ -874,9 +951,10 @@ export async function previewLocalEnrichPlan(params: {
     }
   }
 
-  // 按单线程温和节流 + 每批次冷却停顿估算秒数
-  const cardSec =
-    uncachedCardCount * 0.55 + Math.floor(uncachedCardCount / 50) * 2.5;
+  // 按批量等级（50 人/批）或免 Cookie 单查温和节流估算秒数
+  const cardSec = cardBatchMode
+    ? Math.ceil(uncachedCardCount / 50) * 0.55
+    : uncachedCardCount * 0.55 + Math.floor(uncachedCardCount / 50) * 2.5;
   const dynSec =
     uncachedDynCount * 0.95 + Math.floor(uncachedDynCount / 30) * 3.5;
 
@@ -885,13 +963,16 @@ export async function previewLocalEnrichPlan(params: {
     uncachedDynCount,
     cachedHitCount,
     estimatedSeconds: Math.ceil(cardSec + dynSec),
+    cardBatchMode,
   };
 }
 
 /**
  * 按需补齐候选人的过滤字段（LV 等级 / 关注数 / 粉丝数 / 近 5 条动态）：
  * - 命中「过滤免去条件」或 UP 主本人直接跳过额外查询；
- * - 全程单线程温和节流 + 批次歇息防 412，遇 412 自动冷却重试；
+ * - 仅需等级时自动走 50 人/批极速通道，大幅降低请求数避免 -352；
+ * - 完整名片查询走免 Cookie 游客态 + -352 自动换 buvid3 + 备用接口兜底；
+ * - 已因等级/关注/粉丝条件淘汰的候选人自动免扫近 5 条动态，显著减轻 412 压力；
  * - 任何接口重试后仍失败绝不静默忽略，交由 onRequestFailure 弹窗报错误让用户决策继续或重试。
  */
 export async function enrichCandidatesLocally(params: {
@@ -933,6 +1014,10 @@ export async function enrichCandidatesLocally(params: {
 
   const cardQueue: CandidateProfile[] = [];
   const dynamicsQueue: CandidateProfile[] = [];
+  const existingCardCacheMap = new Map<
+    string,
+    { following: number | null; follower: number | null }
+  >();
   let usedLocalCache = false;
 
   for (const user of cloned) {
@@ -948,6 +1033,10 @@ export async function enrichCandidatesLocally(params: {
       const cachedCard = ignoreCache ? null : await getCachedUserCard(user.uid);
       if (cachedCard) {
         usedLocalCache = true;
+        existingCardCacheMap.set(user.uid, {
+          following: cachedCard.following,
+          follower: cachedCard.follower,
+        });
         if (user.level === null && cachedCard.level !== null) {
           user.level = cachedCard.level;
         }
@@ -981,7 +1070,7 @@ export async function enrichCandidatesLocally(params: {
     }
   }
 
-  const totalTasks = cardQueue.length + dynamicsQueue.length;
+  let totalTasks = cardQueue.length + dynamicsQueue.length;
   if (totalTasks === 0) {
     return { enriched: cloned, warnings, usedLocalCache };
   }
@@ -998,11 +1087,84 @@ export async function enrichCandidatesLocally(params: {
   let skippedDynCount = 0;
   let cautiousMode = false;
 
-  // 1) 单线程温和节流拉取名片（每 50 人停顿 2.5s 防频控）
-  if (cardQueue.length > 0) {
-    for (let i = 0; i < cardQueue.length; i++) {
+  // 1A) 若仅需查等级（未启用关注数/粉丝数过滤）且支持 v1.11 批量等级接口，优先 50 人/批极速查询
+  let remainingCardQueue: CandidateProfile[] = cardQueue;
+  const canUseBatchLevel = Boolean(
+    cardQueue.length > 0 &&
+    needLevel &&
+    !needFollowingOrFollower &&
+    auth.mode !== "guest" &&
+    supportsBatchUserLevels(bridge),
+  );
+
+  if (canUseBatchLevel) {
+    const userByUid = new Map(cardQueue.map((u) => [u.uid, u]));
+    const guardedBatch = await callBridgeTaskWithGuard<{
+      items: Array<{
+        uid: string;
+        level: number | null;
+        avatar?: string;
+        uname?: string;
+      }>;
+      skippedUids?: string[];
+      requiresGuestFallback?: boolean;
+    }>({
+      method: "fetchUserLevelsBatch",
+      payload: { uids: cardQueue.map((u) => u.uid), auth },
+      stage: "local-enrich",
+      apiLabel: `批量查询用户等级（共 ${cardQueue.length} 人）`,
+      allowSkip: true,
+      onProgress,
+      signal,
+      onRequestFailure,
+    });
+    if (guardedBatch.hit412) cautiousMode = true;
+
+    if (guardedBatch.skipped || !guardedBatch.data) {
+      skippedCardCount += cardQueue.length;
+      finished += cardQueue.length;
+      remainingCardQueue = [];
+    } else {
+      const resolvedUids = new Set<string>();
+      const skippedSet = new Set<string>(guardedBatch.data.skippedUids ?? []);
+      const nowTs = Date.now();
+
+      for (const item of guardedBatch.data.items ?? []) {
+        const target = userByUid.get(item.uid);
+        if (!target) continue;
+        resolvedUids.add(item.uid);
+        if (item.level !== null) target.level = item.level;
+        if (!target.avatar && item.avatar) target.avatar = item.avatar;
+        if ((!target.uname || target.uname.startsWith("UID_")) && item.uname) {
+          target.uname = item.uname;
+        }
+        const prevFollow = existingCardCacheMap.get(item.uid);
+        await saveCachedUserCard({
+          uid: item.uid,
+          level: item.level ?? target.level,
+          following: prevFollow?.following ?? target.following ?? null,
+          follower: prevFollow?.follower ?? target.follower ?? null,
+          avatar: target.avatar,
+          uname: target.uname,
+          fetchedAt: nowTs,
+        });
+      }
+
+      skippedCardCount += skippedSet.size;
+      finished += resolvedUids.size + skippedSet.size;
+
+      // 仅对批量接口未返回且未被用户跳过的少量漏网 UID（或登录失效需降级游客态时）走单查补齐
+      remainingCardQueue = cardQueue.filter(
+        (u) => !resolvedUids.has(u.uid) && !skippedSet.has(u.uid),
+      );
+    }
+  }
+
+  // 1B) 免 Cookie 游客态单查完整名片（支持 -352 自动换 buvid3 + 备用接口兜底，每 50 人停顿 2.5s）
+  if (remainingCardQueue.length > 0) {
+    for (let i = 0; i < remainingCardQueue.length; i++) {
       if (signal?.aborted) throw createFrontendAbortError();
-      const user = cardQueue[i];
+      const user = remainingCardQueue[i];
       const guarded = await callBridgeTaskWithGuard<{
         uid: string;
         level: number | null;
@@ -1048,7 +1210,7 @@ export async function enrichCandidatesLocally(params: {
         total: totalTasks,
       });
 
-      if (i < cardQueue.length - 1) {
+      if (i < remainingCardQueue.length - 1) {
         const batchInterval = cautiousMode ? 30 : 50;
         if ((i + 1) % batchInterval === 0) {
           const restMs = cautiousMode ? 4500 : 2500;
@@ -1070,11 +1232,27 @@ export async function enrichCandidatesLocally(params: {
     }
   }
 
-  // 2) 单线程温和节流拉取用户近 5 条动态（feed/space 极易 412，每 30 人自动停顿 3.5s）
-  if (dynamicsQueue.length > 0) {
-    for (let i = 0; i < dynamicsQueue.length; i++) {
+  // 2) 短路优化：已因等级/关注数/粉丝数确定淘汰的候选人无需再联网扫描近 5 条动态，显著降低 412 风险
+  const activeDynamicsQueue = dynamicsQueue.filter(
+    (u) => !isAlreadyDisqualifiedByCardFilters(u, filters),
+  );
+  const shortCircuitedDynCount =
+    dynamicsQueue.length - activeDynamicsQueue.length;
+  if (shortCircuitedDynCount > 0) {
+    totalTasks = Math.max(finished, totalTasks - shortCircuitedDynCount);
+    onProgress?.({
+      stage: "local-enrich",
+      message: `已由等级/关注/粉丝条件提前筛掉 ${shortCircuitedDynCount} 人，免扫其近 5 条动态（剩余待扫 ${activeDynamicsQueue.length} 人）`,
+      current: finished,
+      total: totalTasks,
+    });
+  }
+
+  // 3) 单线程温和节流拉取剩余有效候选人的近 5 条动态（feed/space 极易 412，每 30 人自动停顿 3.5s）
+  if (activeDynamicsQueue.length > 0) {
+    for (let i = 0; i < activeDynamicsQueue.length; i++) {
       if (signal?.aborted) throw createFrontendAbortError();
-      const user = dynamicsQueue[i];
+      const user = activeDynamicsQueue[i];
       const guarded = await callBridgeTaskWithGuard<{
         uid: string;
         items: UserRecentDynamicItem[];
@@ -1111,7 +1289,7 @@ export async function enrichCandidatesLocally(params: {
         total: totalTasks,
       });
 
-      if (i < dynamicsQueue.length - 1) {
+      if (i < activeDynamicsQueue.length - 1) {
         const batchInterval = cautiousMode ? 20 : 30;
         if ((i + 1) % batchInterval === 0) {
           const restMs = cautiousMode ? 5500 : 3500;

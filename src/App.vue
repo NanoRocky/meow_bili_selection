@@ -404,11 +404,17 @@ const cookieRequiredSelectedDims = computed<FetchDimension[]>(() =>
   requiredDims.value.filter((d) => COOKIE_REQUIRED_DIMS.includes(d)),
 );
 
-/** 是否必须使用本机 Cookie（全局模式始终需要本机登录账号；动态/视频模式仅在勾选登录态维度时必填） */
+const cookieRequiredReasons = computed<string[]>(() => {
+  const list = cookieRequiredSelectedDims.value.map((d) => DIM_LABELS[d]);
+  if (filters.value.excludePureLotteryReposts) {
+    list.push("近 5 条动态过滤");
+  }
+  return list;
+});
+
+/** 是否必须使用本机 Cookie（全局模式始终需要登录账号；动态/视频模式勾选需登录态的互动维度或动态扫描过滤时必填） */
 const isCookieRequired = computed(
-  () =>
-    sourceMode.value === "global" ||
-    cookieRequiredSelectedDims.value.length > 0,
+  () => sourceMode.value === "global" || cookieRequiredReasons.value.length > 0,
 );
 
 const isLocalFilterEnabled = computed(() =>
@@ -747,11 +753,16 @@ const handleStartCollect = async (
 
   const needsNetworkCollect = ignoreCache || effectiveMissingDims.length > 0;
 
+  if (
+    (needsNetworkCollect || filters.value.excludePureLotteryReposts) &&
+    isCookieRequired.value &&
+    !hasActiveCookie.value
+  ) {
+    errorBanner.value = `已勾选需要登录态的功能（${cookieRequiredReasons.value.join("、")}），请在下方开启「无感调用浏览器已登录 B 站 Cookie」或手动填写 Cookie 后再开始喵~`;
+    return;
+  }
+
   if (needsNetworkCollect) {
-    if (isCookieRequired.value && !hasActiveCookie.value) {
-      errorBanner.value = `已勾选需要登录态的功能（${cookieRequiredSelectedDims.value.map((d) => DIM_LABELS[d]).join("、")}），请在下方开启「无感调用浏览器已登录 B 站 Cookie」或手动填写 Cookie 后再开始喵~`;
-      return;
-    }
     if (!currentOriginAllowed.value) {
       errorBanner.value = `当前访问域不在桥接插件授权白名单内，请使用正式域 ${PRODUCTION_BRIDGE_ORIGIN}`;
       return;
@@ -1329,11 +1340,13 @@ const handleStartCollect = async (
     const enrichPlan = await previewLocalEnrichPlan({
       candidates: basePool,
       filters: filters.value,
+      auth: activeAuth.value,
       ignoreCache,
     });
     if (
       enrichPlan.uncachedDynCount >= 80 ||
-      enrichPlan.uncachedCardCount + enrichPlan.uncachedDynCount >= 120
+      (!enrichPlan.cardBatchMode &&
+        enrichPlan.uncachedCardCount + enrichPlan.uncachedDynCount >= 120)
     ) {
       const proceedEnrich = await confirmHeavyScan({
         title: "前置过滤需扫描人数较多，请注意 412 风控与耗时",
@@ -2931,11 +2944,7 @@ const handleSanitizeIntInput = (
                 </template>
                 <template v-else>
                   必填 · 已选
-                  {{
-                    cookieRequiredSelectedDims
-                      .map((d) => DIM_LABELS[d])
-                      .join("、")
-                  }}
+                  {{ cookieRequiredReasons.join("、") }}
                 </template>
               </span>
             </span>
