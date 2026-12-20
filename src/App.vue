@@ -493,8 +493,42 @@ interface FastChannelModalState {
   targetDetail: DynamicMeta | null;
 }
 
+interface ApiLimitConfirmPrompt {
+  kind: "global_fans_1000" | "video_likes_inaccurate";
+  title: string;
+  subtitle: string;
+  summary: string;
+  detail: string;
+  ignoreCache: boolean;
+  skipOwnerConfirm?: boolean;
+  skipFastChannelSuggest?: boolean;
+  targetDetail?: DynamicMeta | null;
+}
+
 const ownerMismatchPrompt = ref<OwnerMismatchPrompt | null>(null);
 const fastChannelModal = ref<FastChannelModalState | null>(null);
+const apiLimitConfirmPrompt = ref<ApiLimitConfirmPrompt | null>(null);
+
+const handleCancelApiLimitConfirm = () => {
+  apiLimitConfirmPrompt.value = null;
+};
+
+const handleConfirmApiLimitContinue = () => {
+  const prompt = apiLimitConfirmPrompt.value;
+  if (!prompt) return;
+  apiLimitConfirmPrompt.value = null;
+  appendDebugLog({
+    level: "warn",
+    tag: "接口限制确认",
+    message: `用户已确认「${prompt.title}」，继续执行本次拉取`,
+  });
+  void handleStartCollect(prompt.ignoreCache, {
+    skipApiLimitConfirm: true,
+    skipOwnerConfirm: prompt.skipOwnerConfirm,
+    skipFastChannelSuggest: prompt.skipFastChannelSuggest,
+    precheckedDetail: prompt.targetDetail ?? undefined,
+  });
+};
 
 const handleCancelOwnerMismatch = () => {
   ownerMismatchPrompt.value = null;
@@ -506,6 +540,7 @@ const handleConfirmOwnerMismatch = () => {
   ownerMismatchPrompt.value = null;
   void handleStartCollect(prompt.ignoreCache, {
     skipOwnerConfirm: true,
+    skipApiLimitConfirm: true,
     precheckedDetail: prompt.targetDetail,
   });
 };
@@ -522,6 +557,7 @@ const handleDisableFastChannelAndContinue = () => {
   void handleStartCollect(modal.ignoreCache, {
     skipOwnerConfirm: true,
     skipFastChannelSuggest: true,
+    skipApiLimitConfirm: true,
     precheckedDetail: modal.targetDetail,
   });
 };
@@ -536,6 +572,7 @@ const handleEnableFastChannelAndContinue = () => {
   void handleStartCollect(modal.ignoreCache, {
     skipOwnerConfirm: true,
     skipFastChannelSuggest: true,
+    skipApiLimitConfirm: true,
     precheckedDetail: modal.targetDetail,
   });
 };
@@ -547,6 +584,7 @@ const handleKeepLegacyFollowersAndContinue = () => {
   void handleStartCollect(modal.ignoreCache, {
     skipOwnerConfirm: true,
     skipFastChannelSuggest: true,
+    skipApiLimitConfirm: sourceMode.value !== "global",
     precheckedDetail: modal.targetDetail,
   });
 };
@@ -802,6 +840,7 @@ const handleCancelCollect = () => {
   if (heavyScanPrompt.value) {
     handleResolveHeavyScan(false);
   }
+  apiLimitConfirmPrompt.value = null;
   isCollecting.value = false;
   progressInfo.value = null;
 };
@@ -819,14 +858,17 @@ const handleStartCollect = async (
   options?: {
     skipOwnerConfirm?: boolean;
     skipFastChannelSuggest?: boolean;
+    skipApiLimitConfirm?: boolean;
     precheckedDetail?: DynamicMeta | null;
   },
 ) => {
   const skipOwnerConfirm = Boolean(options?.skipOwnerConfirm);
   const skipFastChannelSuggest = Boolean(options?.skipFastChannelSuggest);
+  const skipApiLimitConfirm = Boolean(options?.skipApiLimitConfirm);
   errorBanner.value = "";
   ownerMismatchPrompt.value = null;
   fastChannelModal.value = null;
+  apiLimitConfirmPrompt.value = null;
   const mode = sourceMode.value;
   let cacheKey = currentTargetCacheKey.value;
 
@@ -922,6 +964,37 @@ const handleStartCollect = async (
       errorBanner.value = bridgeVersion.value
         ? `检测到旧版油猴桥接脚本（v${bridgeVersion.value}），请先点击顶部「升级安全桥接 ${latestBridgeLabel}」并刷新页面`
         : "尚未检测到配套安全油猴桥接脚本，请先点击顶部「安装安全桥接」安装并刷新页面";
+      return;
+    }
+  }
+
+  // 提交前置提醒：全局纯粉丝受 B 站前 1000 位接口限制；视频点赞受限于无全量历史赞接口可能不准确（均允许继续）
+  if (!skipApiLimitConfirm) {
+    if (mode === "global" && needsFullFollowersScan.value) {
+      apiLimitConfirmPrompt.value = {
+        kind: "global_fans_1000",
+        title: "全局粉丝抽选范围提示",
+        subtitle: "受 B 站接口限制，仅能拿到最新前 1000 位粉丝",
+        summary:
+          "当前全局模式需要直接遍历粉丝列表。受 B 站粉丝接口服务端上限限制，最多只能拿到最新的前 1000 位粉丝，超过 1000 位的较早粉丝 B 站接口不再返回。",
+        detail:
+          "如果你希望基于这前 1000 位粉丝（或你的总粉丝数不超过 1000 人）开抽，仍可点击「仍要继续」直接拉取；若希望在完整的大航海舰长或粉丝团名单中抽选，也可返回勾选对应身份项。",
+        ignoreCache,
+      };
+      return;
+    }
+
+    if (mode === "video" && reqDims.includes("likes")) {
+      apiLimitConfirmPrompt.value = {
+        kind: "video_likes_inaccurate",
+        title: "视频点赞列表可能不准确",
+        subtitle: "B 站未提供完整历史视频点赞人接口，结果仅供参考",
+        summary:
+          "当前视频模式已勾选「点赞视频」。由于 B 站没有开放完整的视频点赞用户列表接口，本工具仅能从 UP 主消息中心收到的赞通知与视频关联动态点赞中汇总，点赞列表可能不完整或不准确。",
+        detail:
+          "对于发布较久或点赞量较高的视频，较早的点赞记录可能无法完整召回。若需严格完整的参与名单，建议返回取消勾选「点赞视频」改用评论、转发或弹幕，也可点击「仍要继续」继续拉取。",
+        ignoreCache,
+      };
       return;
     }
   }
@@ -1108,6 +1181,30 @@ const handleStartCollect = async (
       isOwnContent &&
       reqDims.includes("followers"),
     );
+
+    // 全局模式下若同时勾选了「UP 主粉丝」且用户明确选择关闭快速通道遍历粉丝列表（无舰长名单兜底），同样提示前 1000 位限制
+    if (
+      !skipApiLimitConfirm &&
+      mode === "global" &&
+      reqDims.includes("followers") &&
+      !useFastFollowersNow &&
+      !reqDims.includes("guards")
+    ) {
+      apiLimitConfirmPrompt.value = {
+        kind: "global_fans_1000",
+        title: "全局粉丝抽选范围提示",
+        subtitle: "受 B 站接口限制，仅能拿到最新前 1000 位粉丝",
+        summary:
+          "当前全局模式已选择直接遍历粉丝列表。受 B 站粉丝接口服务端上限限制，最多只能拿到最新的前 1000 位粉丝，超过 1000 位的较早粉丝 B 站接口不再返回。",
+        detail:
+          "点击「仍要继续」将继续基于这前 1000 位粉丝拉取并抽选；若希望按完整粉丝团名单精准核验关注状态，可返回开启「关注状态快速校验通道」。",
+        ignoreCache,
+        skipOwnerConfirm: true,
+        skipFastChannelSuggest: true,
+        targetDetail,
+      };
+      return;
+    }
     let activeCache: CachedDynamicRecord;
     let collectWarnings: string[] = [];
     let usedDynamicCache = false;
@@ -1630,7 +1727,7 @@ const handleStartCollect = async (
 /** 审核弹窗点击「重新载入」：关闭弹窗并忽略全部缓存重新拉取 */
 const handleReloadIgnoreCache = () => {
   showReviewModal.value = false;
-  void handleStartCollect(true);
+  void handleStartCollect(true, { skipApiLimitConfirm: true });
 };
 
 /** 本地一键演示模式（适配当前所选的动态 / 视频 / 全局三种模式，不改写用户输入框） */
@@ -2579,6 +2676,48 @@ const handleSanitizeIntInput = (
                   >「关注 UP 主」</strong
                 >的完整精准核验仅对<strong>本人发布的视频</strong>才能正常工作（非本人账号无法读取他人视频的弹幕发送者与点赞列表）；评论
                 / 转发 / 舰长 / 粉丝团不限本人。
+              </span>
+            </div>
+
+            <!-- 全局模式：B 站粉丝接口前 1000 位限制提示 -->
+            <div
+              v-if="sourceMode === 'global'"
+              class="rounded-2xl px-3.5 py-2.5 border text-[11px] leading-relaxed flex items-start gap-2 transition-colors"
+              :class="
+                requirements.followers
+                  ? 'bg-amber-50/90 dark:bg-amber-500/12 border-amber-200/90 dark:border-amber-500/30 text-amber-800 dark:text-amber-200'
+                  : 'bg-[#f4f8ff] dark:bg-sky-500/10 border-[#dbe8fb] dark:border-sky-500/25 text-slate-600 dark:text-slate-300'
+              "
+            >
+              <AlertCircle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>
+                <strong>提示：</strong>受 B
+                站粉丝列表接口限制，全局抽选直接拉取<strong
+                  >「UP 主粉丝」</strong
+                >最多只能拿到最新的<strong>前 1000 位</strong
+                >粉丝（仍允许继续抽选）；若同时勾选「大航海舰长」或「粉丝团」并开启快速通道，则会针对对应名单精准核验关注状态，不受
+                1000 位上限影响。
+              </span>
+            </div>
+
+            <!-- 全局模式：B 站粉丝接口前 1000 位限制提示 -->
+            <div
+              v-if="sourceMode === 'global'"
+              class="rounded-2xl px-3.5 py-2.5 border text-[11px] leading-relaxed flex items-start gap-2 transition-colors"
+              :class="
+                requirements.followers
+                  ? 'bg-amber-50/90 dark:bg-amber-500/12 border-amber-200/90 dark:border-amber-500/30 text-amber-800 dark:text-amber-200'
+                  : 'bg-[#f4f8ff] dark:bg-sky-500/10 border-[#dbe8fb] dark:border-sky-500/25 text-slate-600 dark:text-slate-300'
+              "
+            >
+              <AlertCircle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>
+                <strong>提示：</strong>受 B
+                站粉丝列表接口限制，全局抽选直接拉取<strong
+                  >「UP 主粉丝」</strong
+                >最多只能拿到最新的<strong>前 1000 位</strong
+                >粉丝（仍允许继续抽选）；若同时勾选「大航海舰长」或「粉丝团」并开启快速通道，则会针对对应名单精准核验关注状态，不受
+                1000 位上限影响。
               </span>
             </div>
 
@@ -3898,6 +4037,90 @@ const handleSanitizeIntInput = (
                 class="btn-bili text-xs px-5 py-2.5"
               >
                 继续拉取
+              </button>
+            </div>
+          </div>
+        </div>
+      </transition>
+    </teleport>
+
+    <!-- 提交前 B 站接口能力限制提示弹窗（全局粉丝前 1000 位 / 视频点赞列表可能不准确） -->
+    <teleport to="body">
+      <transition
+        enter-active-class="transition duration-200 ease-out"
+        enter-from-class="opacity-0"
+        enter-to-class="opacity-100"
+        leave-active-class="transition duration-150 ease-in"
+        leave-from-class="opacity-100"
+        leave-to-class="opacity-0"
+      >
+        <div
+          v-if="apiLimitConfirmPrompt"
+          class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/55 backdrop-blur-sm"
+          @click.self="handleCancelApiLimitConfirm"
+        >
+          <div class="bento-card w-full max-w-lg overflow-hidden">
+            <div
+              class="px-6 py-4 border-b border-[#e3ecf9] dark:border-[#24314a] flex items-center justify-between gap-3"
+            >
+              <div class="flex items-center gap-3 min-w-0">
+                <div
+                  class="w-10 h-10 rounded-2xl bg-amber-100/90 dark:bg-amber-500/20 text-amber-600 dark:text-amber-300 flex items-center justify-center shrink-0"
+                >
+                  <AlertTriangle class="w-5 h-5" />
+                </div>
+                <div class="min-w-0">
+                  <h3
+                    class="text-base font-bold text-slate-800 dark:text-slate-100 truncate"
+                  >
+                    {{ apiLimitConfirmPrompt.title }}
+                  </h3>
+                  <p
+                    class="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5"
+                  >
+                    {{ apiLimitConfirmPrompt.subtitle }}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                @click="handleCancelApiLimitConfirm"
+                class="p-2 rounded-xl text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors cursor-pointer"
+                aria-label="关闭"
+              >
+                <X class="w-4 h-4" />
+              </button>
+            </div>
+
+            <div class="p-6 space-y-3.5 text-xs leading-relaxed">
+              <div
+                class="rounded-2xl p-4 bg-amber-50/90 dark:bg-amber-500/12 border border-amber-200/90 dark:border-amber-500/30 text-amber-800 dark:text-amber-200 space-y-2"
+              >
+                <p class="font-semibold">
+                  {{ apiLimitConfirmPrompt.summary }}
+                </p>
+                <p class="opacity-90">
+                  {{ apiLimitConfirmPrompt.detail }}
+                </p>
+              </div>
+            </div>
+
+            <div
+              class="px-6 py-4 border-t border-[#e3ecf9] dark:border-[#24314a] bg-[#f8fafd] dark:bg-[#101726]/70 flex items-center justify-end gap-2.5 flex-wrap"
+            >
+              <button
+                type="button"
+                @click="handleCancelApiLimitConfirm"
+                class="btn-ghost text-xs px-4 py-2.5 border border-[#dce6f5] dark:border-[#293855]"
+              >
+                取消返回
+              </button>
+              <button
+                type="button"
+                @click="handleConfirmApiLimitContinue"
+                class="btn-bili text-xs px-5 py-2.5"
+              >
+                已知晓，仍要继续
               </button>
             </div>
           </div>
