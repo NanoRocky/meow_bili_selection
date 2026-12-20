@@ -2700,27 +2700,6 @@ const handleSanitizeIntInput = (
               </span>
             </div>
 
-            <!-- 全局模式：B 站粉丝接口前 1000 位限制提示 -->
-            <div
-              v-if="sourceMode === 'global'"
-              class="rounded-2xl px-3.5 py-2.5 border text-[11px] leading-relaxed flex items-start gap-2 transition-colors"
-              :class="
-                requirements.followers
-                  ? 'bg-amber-50/90 dark:bg-amber-500/12 border-amber-200/90 dark:border-amber-500/30 text-amber-800 dark:text-amber-200'
-                  : 'bg-[#f4f8ff] dark:bg-sky-500/10 border-[#dbe8fb] dark:border-sky-500/25 text-slate-600 dark:text-slate-300'
-              "
-            >
-              <AlertCircle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
-              <span>
-                <strong>提示：</strong>受 B
-                站粉丝列表接口限制，全局抽选直接拉取<strong
-                  >「UP 主粉丝」</strong
-                >最多只能拿到最新的<strong>前 1000 位</strong
-                >粉丝（仍允许继续抽选）；若同时勾选「大航海舰长」或「粉丝团」并开启快速通道，则会针对对应名单精准核验关注状态，不受
-                1000 位上限影响。
-              </span>
-            </div>
-
             <!-- 抽选条件的关注时长门槛子配置 -->
             <div
               v-if="requirements.followers"
