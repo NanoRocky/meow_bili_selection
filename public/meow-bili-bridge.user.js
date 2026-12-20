@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         猫猫小破站抽选助手 · 安全签名桥接脚本
 // @namespace    https://biliselection.nanorocky.top/
-// @version      1.9
+// @version      1.10
 // @description  严格绑定 biliselection.nanorocky.top，采用 ECDSA P-256 非对称验签 + 1 秒混淆时间戳 + 一次性 Nonce 防重放保护；全量直连 B 站接口（支持动态 / 视频 / 全局抽选与无感浏览器登录态），零后端、Cookie 永不外传
 // @author       NanoRocky
 // @license      AGPL-3.0-only
@@ -530,19 +530,27 @@
               : "abort",
           );
         };
-        onRequestFailure(info, done);
+        const ret = onRequestFailure(info, done);
+        if (ret && typeof ret.then === "function") {
+          ret.then(done, () => done("abort"));
+        }
       } catch {
         resolve("abort");
       }
     });
   }
 
-  /** 单次原始 GM HTTP JSON 请求（附加结构化状态码便于重试与 412 判定） */
+  /** 单次原始 GM HTTP JSON 请求（附带安全看门狗超时、onabort 与取消中断保护，绝不永久挂起） */
   async function rawGmGetJson(url, options = {}) {
     const auth = normalizeAuth(options.auth);
     const referer = options.referer || "https://www.bilibili.com/";
     const origin = options.origin || "https://www.bilibili.com";
     const useGuestBuvid = options.useGuestBuvid !== false;
+    const isAborted = options.isAborted;
+
+    if (typeof isAborted === "function" && isAborted()) {
+      throw createAbortError();
+    }
 
     let anonymous = true;
     let cookieAttr;
@@ -567,15 +575,40 @@
       }
     }
 
+    const effectiveTimeout =
+      typeof options.timeout === "number" && options.timeout > 0
+        ? options.timeout
+        : 18000;
+
     return new Promise((resolve, reject) => {
+      let settled = false;
+      let reqHandle = null;
+      let watchdogTimer = null;
+      let abortPollTimer = null;
+
+      const finish = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        try {
+          if (watchdogTimer && typeof clearTimeout === "function") {
+            clearTimeout(watchdogTimer);
+          }
+          watchdogTimer = null;
+          if (abortPollTimer && typeof clearInterval === "function") {
+            clearInterval(abortPollTimer);
+          }
+          abortPollTimer = null;
+        } catch {
+          // 忽略定时器清理异常，确保 Promise 必定 settle
+        }
+        fn(val);
+      };
+
       const reqDetails = {
         method: "GET",
         url,
         anonymous,
-        timeout:
-          typeof options.timeout === "number" && options.timeout > 0
-            ? options.timeout
-            : 18000,
+        timeout: effectiveTimeout,
         headers: {
           Referer: referer,
           Origin: origin,
@@ -589,30 +622,74 @@
                 : `B 站接口返回 HTTP ${res.status}`,
             );
             err.httpStatus = res.status;
-            reject(err);
+            finish(reject, err);
             return;
           }
           try {
-            resolve(JSON.parse(res.responseText));
+            finish(resolve, JSON.parse(res.responseText));
           } catch {
             const err = new Error(`解析 B 站 JSON 失败 (HTTP ${res.status})`);
             err.httpStatus = res.status;
-            reject(err);
+            finish(reject, err);
           }
         },
         onerror: () => {
           const err = new Error("请求 B 站接口网络异常");
           err.httpStatus = 0;
-          reject(err);
+          finish(reject, err);
         },
         ontimeout: () => {
           const err = new Error("请求 B 站接口超时");
           err.httpStatus = 0;
-          reject(err);
+          finish(reject, err);
+        },
+        onabort: () => {
+          if (typeof isAborted === "function" && isAborted()) {
+            finish(reject, createAbortError());
+            return;
+          }
+          const err = new Error("请求 B 站接口被中止");
+          err.httpStatus = 0;
+          finish(reject, err);
         },
       };
       if (cookieAttr) reqDetails.cookie = cookieAttr;
-      GM_xmlhttpRequest(reqDetails);
+
+      // JS 侧安全看门狗：防止部分油猴引擎在异常断连或 412 挂起时不触发 ontimeout
+      if (typeof setTimeout === "function") {
+        watchdogTimer = setTimeout(() => {
+          try {
+            reqHandle?.abort?.();
+          } catch {
+            // 忽略中止异常
+          }
+          const err = new Error("请求 B 站接口超时（安全看门狗触发）");
+          err.httpStatus = 0;
+          finish(reject, err);
+        }, effectiveTimeout + 3500);
+      }
+
+      if (typeof isAborted === "function" && typeof setInterval === "function") {
+        abortPollTimer = setInterval(() => {
+          if (isAborted()) {
+            try {
+              reqHandle?.abort?.();
+            } catch {
+              // 忽略中止异常
+            }
+            finish(reject, createAbortError());
+          }
+        }, 250);
+      }
+
+      try {
+        reqHandle = GM_xmlhttpRequest(reqDetails);
+      } catch (err) {
+        finish(
+          reject,
+          err instanceof Error ? err : new Error(String(err || "请求初始化失败")),
+        );
+      }
     });
   }
 
@@ -672,6 +749,15 @@
         is412 || httpStatus === 429 || biliCode === -352 || biliCode === -509;
       if (is412) {
         last412NoticeAt = Date.now();
+        // 支持由上层显式开启“412 快速降级切换备用接口”（如 detail/forward 遇 412 立即切换至官方 detail/reaction）
+        if (options.fallbackOn412) {
+          return {
+            __meow412Fallback: true,
+            code: typeof biliCode === "number" ? biliCode : -412,
+            httpStatus: httpStatus || 412,
+            message: failureMsg,
+          };
+        }
       }
       if (biliCode === -352 || is412) {
         forceRefreshWbi = true;
@@ -768,9 +854,10 @@
 
   async function gmGetJson(url, options = {}) {
     const apiLabel = options.apiLabel || inferApiLabelFromUrl(url);
+    const cbs = options.callbacks || activeInvokeCallbacks || {};
     return await executeRequestWithRetry(
-      () => rawGmGetJson(url, options),
-      { ...options, apiLabel },
+      () => rawGmGetJson(url, { ...options, isAborted: cbs.isAborted }),
+      { ...options, callbacks: cbs, apiLabel },
     );
   }
 
@@ -792,7 +879,7 @@
     return "";
   }
 
-  async function ensureWbiMixinKey(auth, forceRefresh = false) {
+  async function ensureWbiMixinKey(auth, forceRefresh = false, callbacks) {
     const now = Date.now();
     if (!forceRefresh && cachedWbi && now - cachedWbi.fetchedAt < 30 * 60_000) {
       return cachedWbi.mixinKey;
@@ -801,6 +888,7 @@
       "https://api.bilibili.com/x/web-interface/nav",
       {
         auth,
+        callbacks,
         apiLabel: "获取 WBI 签名密钥",
         allowSkip: false,
       },
@@ -841,14 +929,18 @@
   async function gmGetWbiJson(baseUrl, wbiParams, options = {}) {
     const auth = normalizeAuth(options.auth);
     const apiLabel = options.apiLabel || inferApiLabelFromUrl(baseUrl);
+    const cbs = options.callbacks || activeInvokeCallbacks || {};
     return await executeRequestWithRetry(
       async (forceRefreshWbi) => {
-        const mixinKey = await ensureWbiMixinKey(auth, forceRefreshWbi);
+        const mixinKey = await ensureWbiMixinKey(auth, forceRefreshWbi, cbs);
         const q = signWbi(wbiParams, mixinKey);
         const sep = baseUrl.includes("?") ? "&" : "?";
-        return await rawGmGetJson(`${baseUrl}${sep}${q}`, options);
+        return await rawGmGetJson(`${baseUrl}${sep}${q}`, {
+          ...options,
+          isAborted: cbs.isAborted,
+        });
       },
-      { ...options, apiLabel },
+      { ...options, callbacks: cbs, apiLabel },
     );
   }
 
@@ -953,6 +1045,7 @@
     referer,
     totalHint,
     auth,
+    callbacks,
     onProgress,
     assertNotAborted,
   }) {
@@ -978,6 +1071,7 @@
         },
         {
           auth,
+          callbacks,
           referer,
           stage: "comments",
           apiLabel: `拉取评论列表（第 ${page} 页）`,
@@ -1061,7 +1155,7 @@
     };
   }
 
-  /** 通用动态互动拉取（仅转发直连 detail/forward；含点赞走 detail/reaction 并在截断时按需补拉，防重复游标与连续空页空拉） */
+  /** 通用动态互动拉取（温和节流防 detail/forward 412；首包 412 自动秒切官方 detail/reaction 并识别游标提前收敛） */
   async function fetchDynamicReactionsShared({
     dynamicId,
     needLikes,
@@ -1069,13 +1163,16 @@
     forwardHint,
     likeHint,
     auth,
+    callbacks,
     onProgress,
     assertNotAborted,
   }) {
     const likesMap = new Map();
     const repostsMap = new Map();
+    const isAborted = callbacks?.isAborted;
     let truncated = false;
     let warning;
+    let forwardHit412 = false;
 
     /** 纯转发列表拉取（isSupplement=true 表示在 reaction 之后补拉） */
     const runForwardLoop = async (isSupplement) => {
@@ -1091,16 +1188,31 @@
         fPage += 1;
         const query = new URLSearchParams({ id: dynamicId });
         if (fOffset) query.set("offset", fOffset);
+        const allowFastFallback = fPage === 1 && !isSupplement;
         const env = await gmGetJson(
           `https://api.bilibili.com/x/polymer/web-dynamic/v1/detail/forward?${query.toString()}`,
           {
             auth,
+            callbacks,
             referer: `https://www.bilibili.com/opus/${dynamicId}`,
-            timeout: 10000,
+            timeout: 12000,
             stage: "reposts",
             apiLabel: `${isSupplement ? "补充拉取转发列表" : "拉取转发列表"}（第 ${fPage} 页）`,
+            fallbackOn412: allowFastFallback,
           },
         );
+        if (env?.__meow412Fallback) {
+          forwardHit412 = true;
+          failedOnFirstPage = true;
+          onProgress?.({
+            stage: "reposts",
+            message:
+              "纯转发接口 detail/forward 当前触发 B 站 412 限流，自动切换至官方互动接口 detail/reaction 拉取...",
+            current: repostsMap.size,
+            total: forwardHint || undefined,
+          });
+          break;
+        }
         if (env?.__meowSkipped) {
           truncated = true;
           warning =
@@ -1164,13 +1276,25 @@
             warning || `转发列表达到单次翻页上限 (${MAX_PAGES_PER_DIM} 页)`;
           break;
         }
-        await sleepWithJitter(240);
+
+        // detail/forward 对短时高频翻页极易触发 412（约 40 页连续快拉即封），每 15 页自动温和冷却 3 秒
+        if (fPage % 15 === 0) {
+          await sleepWithCountdown(3000, {
+            stage: "reposts",
+            isAborted,
+            onProgress,
+            buildMessage: (sec) =>
+              `已连续拉取 ${fPage} 页转发列表（已获取 ${repostsMap.size} 人），防 B 站 412 冷却 ${sec}s...`,
+          });
+        } else {
+          await sleepWithJitter(480);
+        }
       }
 
       return { reachedEnd, failedOnFirstPage };
     };
 
-    // 场景 A：仅勾选「转发」未勾选「点赞」时，直连纯转发接口 detail/forward，无需先扫海量点赞
+    // 场景 A：仅勾选「转发」未勾选「点赞」时，优先走 detail/forward（更深）；若遇 412 限流则立即秒切官方 detail/reaction
     let needReactionFallback = needLikes;
     if (needReposts && !needLikes) {
       const fwdRes = await runForwardLoop(false);
@@ -1179,7 +1303,7 @@
       }
     }
 
-    // 场景 B：勾选了「点赞」，或纯转发首包失败需用 reaction 兜底
+    // 场景 B：勾选了「点赞」，或纯转发首包 412/失败需用官方互动接口 detail/reaction 兜底
     let reactionReachedEnd = false;
     if (needReactionFallback) {
       let offset = "";
@@ -1197,10 +1321,20 @@
           `https://api.bilibili.com/x/polymer/web-dynamic/v1/detail/reaction?${query.toString()}`,
           {
             auth,
+            callbacks,
             referer: `https://www.bilibili.com/opus/${dynamicId}`,
             timeout: 12000,
+            stage: needReposts ? "reposts" : "likes",
+            apiLabel: `拉取赞与转发互动列表（第 ${page} 页）`,
           },
         );
+        if (env?.__meowSkipped) {
+          warning =
+            warning ||
+            `互动列表第 ${page} 页拉取失败（已由你确认跳过并保留已拉取的转发 ${repostsMap.size} 人 / 点赞 ${likesMap.size} 人）：${env.message}`;
+          truncated = true;
+          break;
+        }
         if (env?.code !== 0) {
           warning = `点赞/转发列表在第 ${page} 页中断 (code=${env?.code ?? "?"}): ${env?.message || env?.msg || "接口限制"}`;
           truncated = true;
@@ -1244,9 +1378,15 @@
         }
         onProgress?.({
           stage: needReposts ? "reposts" : "likes",
-          message: `正在拉取互动列表（第 ${page} 页，转发 ${repostsMap.size} 人 / 点赞 ${likesMap.size} 人）`,
-          current: repostsMap.size + likesMap.size,
-          total: (forwardHint || 0) + (likeHint || 0) || undefined,
+          message:
+            needReposts && !needLikes
+              ? `正在通过互动列表拉取转发用户（第 ${page} 页，已去重 ${repostsMap.size} 人）`
+              : `正在拉取互动列表（第 ${page} 页，转发 ${repostsMap.size} 人 / 点赞 ${likesMap.size} 人）`,
+          current: needReposts && !needLikes ? repostsMap.size : repostsMap.size + likesMap.size,
+          total:
+            needReposts && !needLikes
+              ? forwardHint || undefined
+              : (forwardHint || 0) + (likeHint || 0) || undefined,
         });
         const nextOffset = String(data.offset || "");
         if (
@@ -1259,6 +1399,34 @@
           reactionReachedEnd = true;
           break;
         }
+
+        // B 站 detail/reaction 游标为 JSON {"page":N,"like":...,"repost":...}；
+        // 当仅需转发且 repost=-1（或仅需点赞且 like=-1）时，说明目标子维度已全部拉完，立即收敛避免空扫另一维度
+        let parsedCursor = null;
+        try {
+          if (nextOffset.startsWith("{")) parsedCursor = JSON.parse(nextOffset);
+        } catch {
+          parsedCursor = null;
+        }
+        if (
+          needReposts &&
+          !needLikes &&
+          parsedCursor &&
+          Number(parsedCursor.repost) === -1
+        ) {
+          reactionReachedEnd = true;
+          break;
+        }
+        if (
+          needLikes &&
+          !needReposts &&
+          parsedCursor &&
+          Number(parsedCursor.like) === -1
+        ) {
+          reactionReachedEnd = true;
+          break;
+        }
+
         if (freshRawItems === 0) {
           stalePages += 1;
           if (stalePages >= 4) {
@@ -1275,11 +1443,35 @@
           warning = `互动列表达到单次翻页上限 (${MAX_PAGES_PER_DIM} 页)`;
           break;
         }
-        await sleepWithJitter(250);
+        if (page % 25 === 0) {
+          await sleepWithCountdown(2500, {
+            stage: needReposts ? "reposts" : "likes",
+            isAborted,
+            onProgress,
+            buildMessage: (sec) =>
+              `已连续拉取 ${page} 页互动列表，防风控短暂冷却 ${sec}s...`,
+          });
+        } else {
+          await sleepWithJitter(280);
+        }
       }
 
-      // 仅当 reaction 被截断或未拿到任何转发数据时，才用 detail/forward 补充（避免 reaction 已完整拉完后重复空翻 29 页）
+      if (forwardHit412 && needReposts && repostsMap.size > 0) {
+        if ((forwardHint || 0) > repostsMap.size) {
+          truncated = true;
+          warning =
+            warning ||
+            `B 站纯转发接口 detail/forward 当前处于 412 频控封禁窗口，已自动切换至官方互动接口 detail/reaction 拉取到 ${repostsMap.size} 名最新去重转发用户（动态显示总转发 ${forwardHint}，该接口仅返回近期窗口内转发记录）。`;
+        } else {
+          warning =
+            warning ||
+            `纯转发接口 detail/forward 触发 412 频控，已自动切换至官方互动接口 detail/reaction 完成转发名单拉取（共 ${repostsMap.size} 人）。`;
+        }
+      }
+
+      // 仅当 reaction 被截断或未拿到任何转发数据、且 detail/forward 未 412 时，才尝试用 detail/forward 补充
       if (
+        !forwardHit412 &&
         needReposts &&
         (!reactionReachedEnd || repostsMap.size === 0) &&
         (forwardHint || 0) > 0 &&
@@ -1297,6 +1489,7 @@
     upMid,
     roomId,
     auth,
+    callbacks,
     onProgress,
     assertNotAborted,
   }) {
@@ -1327,10 +1520,18 @@
         `https://api.live.bilibili.com/xlive/app-room/v2/guardTab/topListNew?${query.toString()}`,
         {
           auth,
+          callbacks,
           referer: `https://live.bilibili.com/${roomId}`,
           origin: "https://live.bilibili.com",
+          stage: "guards",
+          apiLabel: `拉取大航海舰长榜（第 ${page} 页）`,
         },
       );
+      if (env?.__meowSkipped) {
+        warning = `大航海舰长榜第 ${page} 页拉取失败（已由你确认跳过并保留已拉取的 ${userMap.size} 人）：${env.message}`;
+        truncated = true;
+        break;
+      }
       if (env?.code !== 0) {
         warning = `拉取大航海列表中断 (code=${env?.code ?? "?"}): ${env?.message || env?.msg || "未知错误"}`;
         truncated = true;
@@ -1395,6 +1596,7 @@
     candidateUids,
     cachedMedalUids,
     auth,
+    callbacks,
     onProgress,
     assertNotAborted,
   }) {
@@ -1421,12 +1623,20 @@
         `https://api.live.bilibili.com/xlive/general-interface/v1/rank/getFansMembersRank?${query.toString()}`,
         {
           auth,
+          callbacks,
           referer: roomId
             ? `https://live.bilibili.com/${roomId}`
             : "https://live.bilibili.com/",
           origin: "https://live.bilibili.com",
+          stage: "fansClub",
+          apiLabel: `拉取粉丝团成员榜（第 ${page} 页）`,
         },
       );
+      if (env?.__meowSkipped) {
+        warning = `粉丝团成员榜第 ${page} 页拉取失败（已由你确认跳过并保留已拉取的 ${userMap.size} 人）：${env.message}`;
+        truncated = true;
+        break;
+      }
       if (env?.code !== 0) {
         warning = `拉取粉丝团成员中断 (code=${env?.code ?? "?"}): ${env?.message || env?.msg || "未知错误"}`;
         truncated = true;
@@ -1488,6 +1698,7 @@
           `https://api.live.bilibili.com/xlive/web-ucenter/user/MedalWall?target_id=${encodeURIComponent(uid)}`,
           {
             auth,
+            callbacks,
             referer: `https://space.bilibili.com/${uid}`,
             origin: "https://space.bilibili.com",
             stage: "fansClub",
@@ -1588,6 +1799,7 @@
     candidateUids,
     cachedRelationUids,
     auth,
+    callbacks,
     onProgress,
     assertNotAborted,
   }) {
@@ -1642,6 +1854,7 @@
         `https://api.bilibili.com/x/relation/interrelations?fids=${batch.join(",")}`,
         {
           auth,
+          callbacks,
           referer: `https://space.bilibili.com/${upMid}/fans/fans`,
           timeout: 10000,
           stage: "followers",
@@ -1710,6 +1923,7 @@
           { mid: item.uid },
           {
             auth,
+            callbacks,
             referer: `https://space.bilibili.com/${item.uid}`,
             timeout: 10000,
             stage: "followers",
@@ -1766,6 +1980,7 @@
           { mid: uid },
           {
             auth,
+            callbacks,
             referer: `https://space.bilibili.com/${uid}`,
             timeout: 10000,
             stage: "followers",
@@ -1832,6 +2047,7 @@
     cachedRelationUids,
     fastFollowerCheck = false,
     auth,
+    callbacks,
     onProgress,
     assertNotAborted,
   }) {
@@ -1842,6 +2058,7 @@
         candidateUids,
         cachedRelationUids,
         auth,
+        callbacks,
         onProgress,
         assertNotAborted,
       });
@@ -1887,6 +2104,7 @@
         `https://api.bilibili.com/x/relation/fans?${query.toString()}`,
         {
           auth,
+          callbacks,
           referer: `https://space.bilibili.com/${upMid}/fans/fans`,
           stage: "followers",
           apiLabel: `拉取 UP 主粉丝列表（第 ${pn} 页）`,
@@ -1959,6 +2177,7 @@
           { mid: uid },
           {
             auth,
+            callbacks,
             referer: `https://space.bilibili.com/${uid}`,
             stage: "followers",
             apiLabel: `精准核验关注状态（UID ${uid}，第 ${checked}/${unchecked.length} 位）`,
@@ -2053,7 +2272,7 @@
       throw new Error("动态 ID 格式不正确");
     }
 
-    const navStatus = await checkAuthStatus(auth);
+    const navStatus = await checkAuthStatus(auth, callbacks);
     if (auth.mode !== "guest" && !navStatus.isLogin) {
       throw new Error(
         auth.mode === "browser"
@@ -2079,6 +2298,7 @@
       },
       {
         auth,
+        callbacks,
         referer: `https://www.bilibili.com/opus/${opusId}`,
         stage: "detail",
         apiLabel: `获取动态 ${opusId} 详情`,
@@ -2137,6 +2357,7 @@
         referer: `https://www.bilibili.com/opus/${opusId}`,
         totalHint: detail.stats.commentCount,
         auth,
+        callbacks,
         onProgress,
         assertNotAborted,
       });
@@ -2153,6 +2374,7 @@
           forwardHint: detail.stats.forwardCount,
           likeHint: detail.stats.likeCount,
           auth,
+          callbacks,
           onProgress,
           assertNotAborted,
         });
@@ -2182,6 +2404,7 @@
         upMid: detail.upMid,
         roomId: detail.roomId,
         auth,
+        callbacks,
         onProgress,
         assertNotAborted,
       });
@@ -2207,6 +2430,7 @@
         candidateUids: Array.from(clubCandidateSet),
         cachedMedalUids: params?.cachedMedalUids,
         auth,
+        callbacks,
         onProgress,
         assertNotAborted,
       });
@@ -2233,6 +2457,7 @@
         cachedRelationUids: params?.cachedRelationUids,
         fastFollowerCheck: Boolean(params?.fastFollowerCheck),
         auth,
+        callbacks,
         onProgress,
         assertNotAborted,
       });
@@ -2271,6 +2496,7 @@
     aid,
     bvid,
     auth,
+    callbacks,
     assertNotAborted,
   }) {
     let offset = "";
@@ -2284,9 +2510,15 @@
           features: "itemOpusStyle",
           ...(offset ? { offset } : {}),
         },
-        { auth, referer: `https://space.bilibili.com/${upMid}/dynamic` },
+        {
+          auth,
+          callbacks,
+          referer: `https://space.bilibili.com/${upMid}/dynamic`,
+          stage: "detail",
+          apiLabel: `定位视频同步动态（第 ${page} 页）`,
+        },
       );
-      if (env?.code !== 0) break;
+      if (env?.__meowSkipped || env?.code !== 0) break;
       const items = Array.isArray(env?.data?.items) ? env.data.items : [];
       for (const it of items) {
         const archive = it?.modules?.module_dynamic?.major?.archive;
@@ -2313,6 +2545,7 @@
     bvid,
     totalHint,
     auth,
+    callbacks,
     onProgress,
     assertNotAborted,
   }) {
@@ -2340,6 +2573,7 @@
           `https://api.bilibili.com/x/v2/dm/search?${query.toString()}`,
           {
             auth,
+            callbacks,
             referer: `https://member.bilibili.com/platform/interact-mgr/danmu`,
             origin: "https://member.bilibili.com",
             stage: "danmaku",
@@ -2409,6 +2643,7 @@
     aid,
     bvid,
     auth,
+    callbacks,
     onProgress,
     assertNotAborted,
   }) {
@@ -2432,10 +2667,17 @@
         `https://api.bilibili.com/x/msgfeed/like?${query.toString()}`,
         {
           auth,
+          callbacks,
           referer: "https://message.bilibili.com/",
           origin: "https://message.bilibili.com",
+          stage: "likes",
+          apiLabel: `检索视频收到的赞（第 ${page} 页）`,
         },
       );
+      if (env?.__meowSkipped) {
+        warning = `检索视频「收到的赞」第 ${page} 页失败（已由你确认跳过）：${env.message}`;
+        break;
+      }
       if (env?.code !== 0) {
         warning = `消息中心「收到的赞」访问受限 (code=${env?.code ?? "?"})`;
         break;
@@ -2503,10 +2745,17 @@
           `https://api.bilibili.com/x/msgfeed/like_detail?${query.toString()}`,
           {
             auth,
+            callbacks,
             referer: "https://message.bilibili.com/",
             origin: "https://message.bilibili.com",
+            stage: "likes",
+            apiLabel: `拉取视频点赞详情（第 ${pn} 页）`,
           },
         );
+        if (env?.__meowSkipped) {
+          warning = `视频点赞详情第 ${pn} 页拉取失败（已由你确认跳过并保留已拉取的 ${userMap.size} 人）：${env.message}`;
+          break;
+        }
         if (env?.code !== 0) break;
         const items = Array.isArray(env?.data?.items) ? env.data.items : [];
         for (const entry of items) {
@@ -2551,7 +2800,7 @@
       throw new Error("请提供有效的视频 BV 号或 av 号");
     }
 
-    const navStatus = await checkAuthStatus(auth);
+    const navStatus = await checkAuthStatus(auth, callbacks);
     if (auth.mode !== "guest" && !navStatus.isLogin) {
       throw new Error(
         auth.mode === "browser"
@@ -2575,6 +2824,7 @@
       `https://api.bilibili.com/x/web-interface/view?${viewQuery}`,
       {
         auth,
+        callbacks,
         referer: bvid
           ? `https://www.bilibili.com/video/${bvid}`
           : `https://www.bilibili.com/video/av${aidInput}`,
@@ -2618,6 +2868,7 @@
         aid,
         bvid: resolvedBvid,
         auth,
+        callbacks,
         assertNotAborted,
       });
     }
@@ -2659,6 +2910,7 @@
         referer: `https://www.bilibili.com/video/${resolvedBvid}`,
         totalHint: detail.stats.commentCount,
         auth,
+        callbacks,
         onProgress,
         assertNotAborted,
       });
@@ -2671,6 +2923,7 @@
         bvid: resolvedBvid,
         totalHint: detail.stats.danmakuCount,
         auth,
+        callbacks,
         onProgress,
         assertNotAborted,
       });
@@ -2696,6 +2949,7 @@
           forwardHint: detail.stats.forwardCount,
           likeHint: detail.stats.likeCount,
           auth,
+          callbacks,
           onProgress,
           assertNotAborted,
         });
@@ -2717,6 +2971,7 @@
             aid,
             bvid: resolvedBvid,
             auth,
+            callbacks,
             onProgress,
             assertNotAborted,
           });
@@ -2770,6 +3025,7 @@
         upMid,
         roomId,
         auth,
+        callbacks,
         onProgress,
         assertNotAborted,
       });
@@ -2795,6 +3051,7 @@
         candidateUids: Array.from(clubCandidateSet),
         cachedMedalUids: params?.cachedMedalUids,
         auth,
+        callbacks,
         onProgress,
         assertNotAborted,
       });
@@ -2828,6 +3085,7 @@
         cachedRelationUids: params?.cachedRelationUids,
         fastFollowerCheck: Boolean(params?.fastFollowerCheck),
         auth,
+        callbacks,
         onProgress,
         assertNotAborted,
       });
@@ -2875,7 +3133,7 @@
       );
     }
 
-    const navStatus = await checkAuthStatus(auth);
+    const navStatus = await checkAuthStatus(auth, callbacks);
     if (!navStatus.isLogin || !navStatus.uid) {
       throw new Error(
         auth.mode === "browser"
@@ -2895,7 +3153,13 @@
 
     const cardEnv = await gmGetJson(
       `https://api.bilibili.com/x/web-interface/card?mid=${encodeURIComponent(upMid)}&photo=false`,
-      { auth, referer: `https://space.bilibili.com/${upMid}` },
+      {
+        auth,
+        callbacks,
+        referer: `https://space.bilibili.com/${upMid}`,
+        stage: "detail",
+        apiLabel: `读取当前登录账号信息（UID ${upMid}）`,
+      },
     );
     const card = cardEnv?.code === 0 ? cardEnv?.data?.card || {} : {};
     const roomId = await fetchLiveRoomIdLocal(upMid);
@@ -2930,6 +3194,7 @@
         upMid,
         roomId,
         auth,
+        callbacks,
         onProgress,
         assertNotAborted,
       });
@@ -2947,6 +3212,7 @@
         candidateUids: [],
         cachedMedalUids: params?.cachedMedalUids,
         auth,
+        callbacks,
         onProgress,
         assertNotAborted,
       });
@@ -2974,6 +3240,7 @@
         cachedRelationUids: params?.cachedRelationUids,
         fastFollowerCheck: useFastFollowers && candidateSet.size > 0,
         auth,
+        callbacks,
         onProgress,
         assertNotAborted,
       });
@@ -2992,6 +3259,7 @@
         candidateUids: followerUids,
         cachedMedalUids: params?.cachedMedalUids,
         auth,
+        callbacks,
         onProgress,
         assertNotAborted,
       });
@@ -3261,6 +3529,7 @@
         ? params.cachedRelationUids
         : [],
       auth,
+      callbacks,
       onProgress: callbacks?.onProgress,
       assertNotAborted,
     });
