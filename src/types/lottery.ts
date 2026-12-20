@@ -307,6 +307,19 @@ export type BridgeFailureHandler = (
   resolve: (decision: BridgeFailureDecision) => void,
 ) => void;
 
+/** 运行调试日志级别 */
+export type BridgeLogLevel = "info" | "api" | "cache" | "warn" | "error" | "ok";
+
+/** 单条运行调试日志事件 */
+export interface BridgeLogEvent {
+  level: BridgeLogLevel;
+  tag: string;
+  message: string;
+  ts?: number;
+}
+
+export type BridgeLogHandler = (ev: BridgeLogEvent) => void;
+
 /** 油猴安全桥接脚本注入到 window 的唯一非对称签名调用入口 */
 export interface MeowBiliBridge {
   version: string;
@@ -320,6 +333,7 @@ export interface MeowBiliBridge {
       onProgress?: (ev: CollectProgressEvent) => void;
       isAborted?: () => boolean;
       onRequestFailure?: BridgeFailureHandler;
+      onLog?: BridgeLogHandler;
     },
   ) => Promise<T>;
 }

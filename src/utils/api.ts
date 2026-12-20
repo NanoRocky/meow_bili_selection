@@ -9,6 +9,7 @@ import type {
   BridgeFailureDecision,
   BridgeFailureHandler,
   BridgeFailureInfo,
+  BridgeLogHandler,
   CandidateProfile,
   CollectProgressEvent,
   CollectResponsePayload,
@@ -127,6 +128,7 @@ async function invokeSignedBridge<T>(
     onProgress?: (ev: CollectProgressEvent) => void;
     isAborted?: () => boolean;
     onRequestFailure?: BridgeFailureHandler;
+    onLog?: BridgeLogHandler;
   },
 ): Promise<T> {
   const bridge = ensureSignedBridgeReady();
@@ -209,6 +211,7 @@ async function callBridgeTaskWithGuard<T>(params: {
   onProgress?: (ev: CollectProgressEvent) => void;
   signal?: AbortSignal;
   onRequestFailure?: BridgeFailureHandler;
+  onLog?: BridgeLogHandler;
 }): Promise<{
   data?: T;
   skipped: boolean;
@@ -234,6 +237,7 @@ async function callBridgeTaskWithGuard<T>(params: {
         onProgress: params.onProgress,
         isAborted: () => Boolean(params.signal?.aborted),
         onRequestFailure: wrappedFailure,
+        onLog: params.onLog,
       });
       if (res && typeof res === "object" && res.skipped === true) {
         return {
@@ -353,6 +357,7 @@ export async function collectDynamicViaBridge(params: {
   onProgress?: (ev: CollectProgressEvent) => void;
   signal?: AbortSignal;
   onRequestFailure?: BridgeFailureHandler;
+  onLog?: BridgeLogHandler;
 }): Promise<CollectResponsePayload> {
   return await invokeSignedBridge<CollectResponsePayload>(
     "collectDynamic",
@@ -369,6 +374,7 @@ export async function collectDynamicViaBridge(params: {
       onProgress: params.onProgress,
       isAborted: () => Boolean(params.signal?.aborted),
       onRequestFailure: params.onRequestFailure,
+      onLog: params.onLog,
     },
   );
 }
@@ -387,6 +393,7 @@ export async function collectVideoViaBridge(params: {
   onProgress?: (ev: CollectProgressEvent) => void;
   signal?: AbortSignal;
   onRequestFailure?: BridgeFailureHandler;
+  onLog?: BridgeLogHandler;
 }): Promise<CollectResponsePayload> {
   return await invokeSignedBridge<CollectResponsePayload>(
     "collectVideo",
@@ -405,6 +412,7 @@ export async function collectVideoViaBridge(params: {
       onProgress: params.onProgress,
       isAborted: () => Boolean(params.signal?.aborted),
       onRequestFailure: params.onRequestFailure,
+      onLog: params.onLog,
     },
   );
 }
@@ -420,6 +428,7 @@ export async function collectGlobalViaBridge(params: {
   onProgress?: (ev: CollectProgressEvent) => void;
   signal?: AbortSignal;
   onRequestFailure?: BridgeFailureHandler;
+  onLog?: BridgeLogHandler;
 }): Promise<CollectResponsePayload> {
   return await invokeSignedBridge<CollectResponsePayload>(
     "collectGlobal",
@@ -435,6 +444,7 @@ export async function collectGlobalViaBridge(params: {
       onProgress: params.onProgress,
       isAborted: () => Boolean(params.signal?.aborted),
       onRequestFailure: params.onRequestFailure,
+      onLog: params.onLog,
     },
   );
 }
@@ -452,6 +462,7 @@ export async function syncOwnerFollowersFastIntoPayload(params: {
   onProgress?: (ev: CollectProgressEvent) => void;
   signal?: AbortSignal;
   onRequestFailure?: BridgeFailureHandler;
+  onLog?: BridgeLogHandler;
 }): Promise<{ usedRelationCache: boolean; fetchedCount: number }> {
   const {
     payload,
@@ -461,6 +472,7 @@ export async function syncOwnerFollowersFastIntoPayload(params: {
     onProgress,
     signal,
     onRequestFailure,
+    onLog,
   } = params;
   const upMid = String(payload.detail.upMid || "").trim();
   if (!upMid || !payload.detail.isCookieOwnerUp || candidateUids.length === 0) {
@@ -538,6 +550,7 @@ export async function syncOwnerFollowersFastIntoPayload(params: {
         onProgress,
         isAborted: () => Boolean(signal?.aborted),
         onRequestFailure,
+        onLog,
       },
     );
     const now = Date.now();
@@ -596,6 +609,7 @@ export async function checkCandidateFollowsViaBridge(
     onProgress?: (ev: CollectProgressEvent) => void;
     signal?: AbortSignal;
     onRequestFailure?: BridgeFailureHandler;
+    onLog?: BridgeLogHandler;
   },
 ): Promise<{
   status: "followed" | "not_followed" | "private" | "unknown";
@@ -626,6 +640,7 @@ export async function checkCandidateFollowsViaBridge(
     onProgress: callbacks?.onProgress,
     signal: callbacks?.signal,
     onRequestFailure: callbacks?.onRequestFailure,
+    onLog: callbacks?.onLog,
   });
   if (guarded.skipped || !guarded.data) {
     return { status: "unknown", fromCache: false, skipped: true };
@@ -661,6 +676,7 @@ export async function syncMedalCacheIntoPayload(params: {
   onProgress?: (ev: CollectProgressEvent) => void;
   signal?: AbortSignal;
   onRequestFailure?: BridgeFailureHandler;
+  onLog?: BridgeLogHandler;
 }): Promise<{ usedMedalCache: boolean; skippedCount: number }> {
   const {
     payload,
@@ -671,6 +687,7 @@ export async function syncMedalCacheIntoPayload(params: {
     onProgress,
     signal,
     onRequestFailure,
+    onLog,
   } = params;
 
   const upMid = payload.detail.upMid;
@@ -751,6 +768,7 @@ export async function syncMedalCacheIntoPayload(params: {
         onProgress,
         signal,
         onRequestFailure,
+        onLog,
       });
       if (guarded.skipped || !guarded.data) {
         skippedCount += 1;
@@ -983,6 +1001,7 @@ export async function enrichCandidatesLocally(params: {
   onProgress?: (ev: CollectProgressEvent) => void;
   signal?: AbortSignal;
   onRequestFailure?: BridgeFailureHandler;
+  onLog?: BridgeLogHandler;
 }): Promise<{
   enriched: CandidateProfile[];
   warnings: string[];
@@ -996,6 +1015,7 @@ export async function enrichCandidatesLocally(params: {
     onProgress,
     signal,
     onRequestFailure,
+    onLog,
   } = params;
   const warnings: string[] = [];
 
@@ -1019,13 +1039,18 @@ export async function enrichCandidatesLocally(params: {
     { following: number | null; follower: number | null }
   >();
   let usedLocalCache = false;
+  let cardCacheHits = 0;
+  let dynCacheHits = 0;
+  let exemptSkipped = 0;
 
   for (const user of cloned) {
     // UP 主自己（用户主动勾选允许参与时）不经过过滤条件与免去规则，无需查询名片与动态
     if (user.isUpOwnerSelf) {
+      exemptSkipped += 1;
       continue;
     }
     if (getFilterExemptionReason(user, filters)) {
+      exemptSkipped += 1;
       continue;
     }
 
@@ -1053,6 +1078,8 @@ export async function enrichCandidatesLocally(params: {
 
       if (missingLevel || missingFollowStat) {
         cardQueue.push(user);
+      } else if (cachedCard) {
+        cardCacheHits += 1;
       }
     }
 
@@ -1062,6 +1089,7 @@ export async function enrichCandidatesLocally(params: {
         : await getCachedUserDynamics(user.uid);
       if (cachedDyn) {
         usedLocalCache = true;
+        dynCacheHits += 1;
         user.recentDynamics = cachedDyn.items;
         user.isAllLotteryRepost = isPureLotteryAccount(cachedDyn.items);
       } else {
@@ -1070,24 +1098,28 @@ export async function enrichCandidatesLocally(params: {
     }
   }
 
-  let totalTasks = cardQueue.length + dynamicsQueue.length;
-  if (totalTasks === 0) {
+  onLog?.({
+    level: cardCacheHits + dynCacheHits > 0 ? "cache" : "info",
+    tag: "过滤富化",
+    message: `进入第二道过滤 ${cloned.length} 人（免去过滤跳过 ${exemptSkipped} 人）| 待查等级/名片 ${cardQueue.length} 人（缓存命中 ${cardCacheHits}）| 初始待扫动态 ${dynamicsQueue.length} 人（缓存命中 ${dynCacheHits}）`,
+  });
+
+  if (cardQueue.length + dynamicsQueue.length === 0) {
     return { enriched: cloned, warnings, usedLocalCache };
   }
 
   if (!isBridgeV3Ready(bridge)) {
     warnings.push(
-      `有 ${totalTasks} 项过滤数据（名片/近 5 条动态）未命中本地缓存，因尚未安装最新安全桥接脚本（${getLatestBridgeLabel()}），已跳过网络拉取。`,
+      `有 ${cardQueue.length + dynamicsQueue.length} 项过滤数据（名片/近 5 条动态）未命中本地缓存，因尚未安装最新安全桥接脚本（${getLatestBridgeLabel()}），已跳过网络拉取。`,
     );
     return { enriched: cloned, warnings, usedLocalCache };
   }
 
-  let finished = 0;
   let skippedCardCount = 0;
   let skippedDynCount = 0;
   let cautiousMode = false;
 
-  // 1A) 若仅需查等级（未启用关注数/粉丝数过滤）且支持 v1.11 批量等级接口，优先 50 人/批极速查询
+  // 1A) 若仅需查等级（未启用关注数/粉丝数过滤）且支持 v1.11+ 批量等级接口，优先 50 人/批极速查询
   let remainingCardQueue: CandidateProfile[] = cardQueue;
   const canUseBatchLevel = Boolean(
     cardQueue.length > 0 &&
@@ -1098,6 +1130,11 @@ export async function enrichCandidatesLocally(params: {
   );
 
   if (canUseBatchLevel) {
+    onLog?.({
+      level: "info",
+      tag: "批量等级",
+      message: `启用 50 人/批极速等级通道，开始查询 ${cardQueue.length} 人（预计 ${Math.ceil(cardQueue.length / 50)} 批）`,
+    });
     const userByUid = new Map(cardQueue.map((u) => [u.uid, u]));
     const guardedBatch = await callBridgeTaskWithGuard<{
       items: Array<{
@@ -1117,12 +1154,12 @@ export async function enrichCandidatesLocally(params: {
       onProgress,
       signal,
       onRequestFailure,
+      onLog,
     });
     if (guardedBatch.hit412) cautiousMode = true;
 
     if (guardedBatch.skipped || !guardedBatch.data) {
       skippedCardCount += cardQueue.length;
-      finished += cardQueue.length;
       remainingCardQueue = [];
     } else {
       const resolvedUids = new Set<string>();
@@ -1151,18 +1188,28 @@ export async function enrichCandidatesLocally(params: {
       }
 
       skippedCardCount += skippedSet.size;
-      finished += resolvedUids.size + skippedSet.size;
 
       // 仅对批量接口未返回且未被用户跳过的少量漏网 UID（或登录失效需降级游客态时）走单查补齐
       remainingCardQueue = cardQueue.filter(
         (u) => !resolvedUids.has(u.uid) && !skippedSet.has(u.uid),
       );
+      onLog?.({
+        level: "ok",
+        tag: "批量等级",
+        message: `批量查询完成：命中 ${resolvedUids.size}/${cardQueue.length} 人${remainingCardQueue.length > 0 ? `，剩余 ${remainingCardQueue.length} 人转免 Cookie 名片单查补齐` : ""}`,
+      });
     }
   }
 
-  // 1B) 免 Cookie 游客态单查完整名片（支持 -352 自动换 buvid3 + 备用接口兜底，每 50 人停顿 2.5s）
+  // 1B) 免 Cookie 游客态单查完整名片（独立进度分母 cardDone / cardTotal，绝不与动态数量叠加混淆）
   if (remainingCardQueue.length > 0) {
-    for (let i = 0; i < remainingCardQueue.length; i++) {
+    const cardTotal = remainingCardQueue.length;
+    onLog?.({
+      level: "info",
+      tag: "名片查询",
+      message: `开始免 Cookie 游客态逐个查询 ${cardTotal} 位用户名片与等级`,
+    });
+    for (let i = 0; i < cardTotal; i++) {
       if (signal?.aborted) throw createFrontendAbortError();
       const user = remainingCardQueue[i];
       const guarded = await callBridgeTaskWithGuard<{
@@ -1181,6 +1228,7 @@ export async function enrichCandidatesLocally(params: {
         onProgress,
         signal,
         onRequestFailure,
+        onLog,
       });
       if (guarded.hit412) cautiousMode = true;
 
@@ -1202,24 +1250,24 @@ export async function enrichCandidatesLocally(params: {
         });
       }
 
-      finished += 1;
+      const cardDone = i + 1;
       onProgress?.({
         stage: "local-enrich",
-        message: `正在查询用户名片与等级（${finished}/${totalTasks}）`,
-        current: finished,
-        total: totalTasks,
+        message: `正在查询用户名片与等级（${cardDone}/${cardTotal}）`,
+        current: cardDone,
+        total: cardTotal,
       });
 
-      if (i < remainingCardQueue.length - 1) {
+      if (i < cardTotal - 1) {
         const batchInterval = cautiousMode ? 30 : 50;
-        if ((i + 1) % batchInterval === 0) {
+        if (cardDone % batchInterval === 0) {
           const restMs = cautiousMode ? 4500 : 2500;
           await sleepCountdownProgress(restMs, {
             stage: "local-enrich",
             signal,
             onProgress,
             buildMessage: (sec) =>
-              `已连续查询 ${i + 1} 位用户名片，防风控短暂停顿 ${sec}s...（总进度 ${finished}/${totalTasks}）`,
+              `已连续查询 ${cardDone}/${cardTotal} 位用户名片，防风控短暂停顿 ${sec}s...`,
           });
         } else {
           const baseDelay = cautiousMode ? 650 : 320;
@@ -1239,18 +1287,28 @@ export async function enrichCandidatesLocally(params: {
   const shortCircuitedDynCount =
     dynamicsQueue.length - activeDynamicsQueue.length;
   if (shortCircuitedDynCount > 0) {
-    totalTasks = Math.max(finished, totalTasks - shortCircuitedDynCount);
+    onLog?.({
+      level: "ok",
+      tag: "短路优化",
+      message: `已由等级/关注/粉丝条件提前筛掉 ${shortCircuitedDynCount} 人，免扫其近 5 条动态，实际待扫 ${activeDynamicsQueue.length} 人`,
+    });
     onProgress?.({
       stage: "local-enrich",
       message: `已由等级/关注/粉丝条件提前筛掉 ${shortCircuitedDynCount} 人，免扫其近 5 条动态（剩余待扫 ${activeDynamicsQueue.length} 人）`,
-      current: finished,
-      total: totalTasks,
+      current: 0,
+      total: activeDynamicsQueue.length || 1,
     });
   }
 
-  // 3) 单线程温和节流拉取剩余有效候选人的近 5 条动态（feed/space 极易 412，每 30 人自动停顿 3.5s）
+  // 3) 单线程温和节流拉取剩余有效候选人的近 5 条动态（独立进度分母 dynDone / dynTotal）
   if (activeDynamicsQueue.length > 0) {
-    for (let i = 0; i < activeDynamicsQueue.length; i++) {
+    const dynTotal = activeDynamicsQueue.length;
+    onLog?.({
+      level: "info",
+      tag: "动态扫描",
+      message: `开始单线程温和扫描 ${dynTotal} 位候选人的近 5 条动态（每 30 人自动冷却停顿防 412）`,
+    });
+    for (let i = 0; i < dynTotal; i++) {
       if (signal?.aborted) throw createFrontendAbortError();
       const user = activeDynamicsQueue[i];
       const guarded = await callBridgeTaskWithGuard<{
@@ -1265,6 +1323,7 @@ export async function enrichCandidatesLocally(params: {
         onProgress,
         signal,
         onRequestFailure,
+        onLog,
       });
       if (guarded.hit412) cautiousMode = true;
 
@@ -1281,24 +1340,24 @@ export async function enrichCandidatesLocally(params: {
         });
       }
 
-      finished += 1;
+      const dynDone = i + 1;
       onProgress?.({
         stage: "local-enrich",
-        message: `正在扫描用户近 5 条动态（${finished}/${totalTasks}${cautiousMode ? " · 412 降速保护中" : ""}）`,
-        current: finished,
-        total: totalTasks,
+        message: `正在扫描用户近 5 条动态（${dynDone}/${dynTotal}${cautiousMode ? " · 412 降速保护中" : ""}）`,
+        current: dynDone,
+        total: dynTotal,
       });
 
-      if (i < activeDynamicsQueue.length - 1) {
+      if (i < dynTotal - 1) {
         const batchInterval = cautiousMode ? 20 : 30;
-        if ((i + 1) % batchInterval === 0) {
+        if (dynDone % batchInterval === 0) {
           const restMs = cautiousMode ? 5500 : 3500;
           await sleepCountdownProgress(restMs, {
             stage: "local-enrich",
             signal,
             onProgress,
             buildMessage: (sec) =>
-              `已连续扫描 ${i + 1} 位用户动态，防 B 站 412 冷却停顿 ${sec}s...（总进度 ${finished}/${totalTasks}）`,
+              `已连续扫描 ${dynDone}/${dynTotal} 位用户动态，防 B 站 412 冷却停顿 ${sec}s...`,
           });
         } else {
           const baseDelay = cautiousMode ? 1100 : 560;
@@ -1309,6 +1368,11 @@ export async function enrichCandidatesLocally(params: {
         }
       }
     }
+    onLog?.({
+      level: "ok",
+      tag: "动态扫描",
+      message: `近 5 条动态扫描完成：已处理 ${dynTotal} 人（跳过 ${skippedDynCount} 人）`,
+    });
   }
 
   if (skippedCardCount > 0) {

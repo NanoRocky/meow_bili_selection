@@ -10,7 +10,14 @@
  * - 支持无感调用浏览器已登录 B 站 Cookie 开关或手动临时填写 Cookie，全部在本机直连执行；
  * - 完整保留：动态/固定人数、抽选粉丝团等级门槛、本地过滤 + 舰长/粉丝团免去条件、1 小时缓存与一键「重新载入」。
  */
-import { ref, computed, watch, onMounted, onBeforeUnmount } from "vue";
+import {
+  ref,
+  computed,
+  watch,
+  nextTick,
+  onMounted,
+  onBeforeUnmount,
+} from "vue";
 import {
   Sparkles,
   Sun,
@@ -49,12 +56,17 @@ import {
   UserCheck,
   Settings2,
   Zap,
+  Terminal,
+  Copy,
+  Check,
 } from "@lucide/vue";
 import type {
   BiliAuthStatus,
   BridgeFailureDecision,
   BridgeFailureHandler,
   BridgeFailureInfo,
+  BridgeLogEvent,
+  BridgeLogLevel,
   CandidateProfile,
   CollectProgressEvent,
   CollectResponsePayload,
@@ -568,6 +580,112 @@ const handleClearCache = async () => {
   }, 2600);
 };
 
+// ===== 底部运行调试日志控制台 =====
+interface DebugLogEntry {
+  id: number;
+  ts: number;
+  level: BridgeLogLevel;
+  tag: string;
+  message: string;
+}
+
+const MAX_DEBUG_LOGS = 800;
+let debugLogSeq = 0;
+const debugLogs = ref<DebugLogEntry[]>([]);
+const debugLogFilter = ref<"all" | "flow" | "api" | "issues">("all");
+const debugLogAutoScroll = ref(true);
+const debugLogCollapsed = ref(false);
+const debugLogCopied = ref(false);
+const debugLogScrollEl = ref<HTMLElement | null>(null);
+
+const formatLogTime = (ts: number): string => {
+  const d = new Date(ts);
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  const pad3 = (n: number) => String(n).padStart(3, "0");
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}.${pad3(d.getMilliseconds())}`;
+};
+
+const appendDebugLog = (ev: BridgeLogEvent) => {
+  debugLogSeq += 1;
+  debugLogs.value.push({
+    id: debugLogSeq,
+    ts: typeof ev.ts === "number" ? ev.ts : Date.now(),
+    level: ev.level,
+    tag: ev.tag,
+    message: ev.message,
+  });
+  if (debugLogs.value.length > MAX_DEBUG_LOGS) {
+    debugLogs.value.splice(0, debugLogs.value.length - MAX_DEBUG_LOGS);
+  }
+  if (debugLogAutoScroll.value && !debugLogCollapsed.value) {
+    void nextTick(() => {
+      const el = debugLogScrollEl.value;
+      if (el) el.scrollTop = el.scrollHeight;
+    });
+  }
+};
+
+const debugLogIssueCount = computed(
+  () =>
+    debugLogs.value.filter(
+      (item) => item.level === "warn" || item.level === "error",
+    ).length,
+);
+
+const filteredDebugLogs = computed(() => {
+  if (debugLogFilter.value === "all") return debugLogs.value;
+  if (debugLogFilter.value === "api") {
+    return debugLogs.value.filter((item) => item.level === "api");
+  }
+  if (debugLogFilter.value === "issues") {
+    return debugLogs.value.filter(
+      (item) => item.level === "warn" || item.level === "error",
+    );
+  }
+  return debugLogs.value.filter((item) => item.level !== "api");
+});
+
+const getLogBadgeClass = (level: BridgeLogLevel): string => {
+  switch (level) {
+    case "ok":
+      return "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-300/60 dark:border-emerald-500/30";
+    case "cache":
+      return "bg-violet-500/12 text-violet-700 dark:text-violet-300 border-violet-300/60 dark:border-violet-500/30";
+    case "api":
+      return "bg-sky-500/12 text-sky-700 dark:text-sky-300 border-sky-300/60 dark:border-sky-500/30";
+    case "warn":
+      return "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-300/70 dark:border-amber-500/35";
+    case "error":
+      return "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-300/70 dark:border-rose-500/35";
+    default:
+      return "bg-slate-500/10 text-slate-600 dark:text-slate-300 border-slate-300/60 dark:border-slate-600/40";
+  }
+};
+
+const handleClearDebugLogs = () => {
+  debugLogs.value = [];
+};
+
+const handleCopyDebugLogs = async () => {
+  const list = filteredDebugLogs.value;
+  if (list.length === 0) return;
+  const text = list
+    .map(
+      (item) =>
+        `[${formatLogTime(item.ts)}] [${item.level.toUpperCase()}/${item.tag}] ${item.message}`,
+    )
+    .join("\n");
+  try {
+    await navigator.clipboard.writeText(text);
+    debugLogCopied.value = true;
+    setTimeout(() => {
+      debugLogCopied.value = false;
+    }, 1800);
+  } catch {
+    // 忽略剪贴板权限拒绝
+  }
+};
+
 // ===== 接口自动重试仍失败时的报错决策弹窗（绝不静默忽略） =====
 interface RequestFailurePromptState {
   info: BridgeFailureInfo;
@@ -586,6 +704,11 @@ const handleBridgeRequestFailure: BridgeFailureHandler = (info, resolve) => {
     resolve("abort");
     return;
   }
+  appendDebugLog({
+    level: info.is412 ? "warn" : "error",
+    tag: "失败弹窗",
+    message: `${info.apiLabel}（重试 ${info.autoRetryCount} 次后仍失败）: ${info.message}`,
+  });
   failurePromptQueue.push({ info, resolve });
   pumpFailurePromptQueue();
 };
@@ -593,6 +716,19 @@ const handleBridgeRequestFailure: BridgeFailureHandler = (info, resolve) => {
 const handleResolveRequestFailure = (decision: BridgeFailureDecision) => {
   const active = requestFailurePrompt.value;
   if (!active) return;
+  const decisionLabel =
+    decision === "retry"
+      ? "立即重试"
+      : decision === "wait_retry"
+        ? "冷却 30 秒后重试"
+        : decision === "skip_continue"
+          ? "跳过此项并继续"
+          : "中止拉取";
+  appendDebugLog({
+    level: decision === "abort" ? "warn" : "info",
+    tag: "用户决策",
+    message: `针对「${active.info.apiLabel}」选择：${decisionLabel}`,
+  });
   requestFailurePrompt.value = null;
   active.resolve(decision);
   pumpFailurePromptQueue();
@@ -645,6 +781,11 @@ const handleResolveHeavyScan = (proceed: boolean) => {
 };
 
 const handleCancelCollect = () => {
+  appendDebugLog({
+    level: "warn",
+    tag: "流程控制",
+    message: "用户手动点击取消，正在中止在途请求...",
+  });
   activeAbortController?.abort();
   activeAbortController = null;
   flushFailurePromptsAsAbort();
@@ -788,6 +929,12 @@ const handleStartCollect = async (
   };
   activeAbortController = new AbortController();
 
+  appendDebugLog({
+    level: "info",
+    tag: "任务启动",
+    message: `模式=${mode} | 目标=${resolvedCacheKey} | 参与要求=[${reqDims.map((d) => DIM_LABELS[d]).join("、")}] | 登录态=${activeAuth.value.mode === "browser" ? "浏览器无感" : activeAuth.value.mode === "manual" ? "手动Cookie" : "无Cookie游客"} | 忽略缓存=${ignoreCache ? "是" : "否"}`,
+  });
+
   try {
     // 1. 获取当前登录账号与目标内容作者归属（优先复用预检或缓存，绝不重复发预检请求）
     let currentLogin: BiliAuthStatus | null = authStatus.value;
@@ -825,6 +972,7 @@ const handleStartCollect = async (
           auth: activeAuth.value,
           signal: activeAbortController.signal,
           onRequestFailure: handleBridgeRequestFailure,
+          onLog: appendDebugLog,
           onProgress: (ev) => {
             progressInfo.value = ev;
           },
@@ -838,6 +986,7 @@ const handleStartCollect = async (
           auth: activeAuth.value,
           signal: activeAbortController.signal,
           onRequestFailure: handleBridgeRequestFailure,
+          onLog: appendDebugLog,
           onProgress: (ev) => {
             progressInfo.value = ev;
           },
@@ -959,6 +1108,11 @@ const handleStartCollect = async (
       activeCache = existingCache;
       collectWarnings = [...existingCache.warnings];
       usedDynamicCache = true;
+      appendDebugLog({
+        level: "cache",
+        tag: "缓存命中",
+        message: `目标 ${resolvedCacheKey} 所选维度全部命中本地 1 小时缓存，0 请求秒速加载`,
+      });
       progressInfo.value = {
         stage: "done",
         message: "全部所选维度均命中本地 1 小时缓存，0 请求秒速加载！",
@@ -1005,6 +1159,11 @@ const handleStartCollect = async (
       }
 
       const dimsToFetch = ignoreCache ? allDims : effectiveMissingDims;
+      appendDebugLog({
+        level: "info",
+        tag: "维度采集",
+        message: `待联网拉取维度：[${dimsToFetch.map((d) => DIM_LABELS[d]).join("、")}] | 快速通道=${useFastFollowersNow ? "开启" : "关闭"} | 脚本=${bridgeVersion.value ? `v${bridgeVersion.value}` : "未知"}`,
+      });
       progressInfo.value = {
         stage: "detail",
         message: `正在拉取：${dimsToFetch.map((d) => DIM_LABELS[d]).join("、")}...`,
@@ -1023,6 +1182,7 @@ const handleStartCollect = async (
           fastFollowerCheck: useFastFollowersNow,
           signal: activeAbortController.signal,
           onRequestFailure: handleBridgeRequestFailure,
+          onLog: appendDebugLog,
           onProgress: (ev) => {
             progressInfo.value = ev;
           },
@@ -1040,6 +1200,7 @@ const handleStartCollect = async (
           fastFollowerCheck: useFastFollowersNow,
           signal: activeAbortController.signal,
           onRequestFailure: handleBridgeRequestFailure,
+          onLog: appendDebugLog,
           onProgress: (ev) => {
             progressInfo.value = ev;
           },
@@ -1054,6 +1215,7 @@ const handleStartCollect = async (
           fastFollowerCheck: useFastFollowersNow,
           signal: activeAbortController.signal,
           onRequestFailure: handleBridgeRequestFailure,
+          onLog: appendDebugLog,
           onProgress: (ev) => {
             progressInfo.value = ev;
           },
@@ -1065,6 +1227,18 @@ const handleStartCollect = async (
       activeCache = await mergeCachedDynamic(localPayload, ignoreCache);
       cachedPreview.value = activeCache;
       collectWarnings = [...activeCache.warnings];
+
+      const dimSummary = Object.entries(localPayload.dimensions)
+        .map(
+          ([k, v]) =>
+            `${DIM_LABELS[k as FetchDimension] || k}=${v?.users.length ?? 0}${v?.totalReported ? `/${v.totalReported}` : ""}${v?.truncated ? "(截断)" : ""}`,
+        )
+        .join("，");
+      appendDebugLog({
+        level: "ok",
+        tag: "维度完成",
+        message: `采集落盘完成：${dimSummary || "无新增维度"}`,
+      });
     }
 
     const mergedPayload: CollectResponsePayload = {
@@ -1092,6 +1266,7 @@ const handleStartCollect = async (
           ignoreCache,
           signal: activeAbortController.signal,
           onRequestFailure: handleBridgeRequestFailure,
+          onLog: appendDebugLog,
           onProgress: (ev) => {
             progressInfo.value = ev;
           },
@@ -1130,6 +1305,7 @@ const handleStartCollect = async (
           ignoreCache,
           signal: activeAbortController.signal,
           onRequestFailure: handleBridgeRequestFailure,
+          onLog: appendDebugLog,
           onProgress: (ev) => {
             progressInfo.value = ev;
           },
@@ -1288,6 +1464,7 @@ const handleStartCollect = async (
               {
                 signal: activeAbortController.signal,
                 onRequestFailure: handleBridgeRequestFailure,
+                onLog: appendDebugLog,
                 onProgress: (ev) => {
                   progressInfo.value = ev;
                 },
@@ -1337,6 +1514,11 @@ const handleStartCollect = async (
     }
 
     // 开始大批量前置过滤扫描前，先 0 请求预估需联网查询的未缓存人数，人数较多时弹窗提示风险与预计耗时
+    appendDebugLog({
+      level: "info",
+      tag: "第一道交集",
+      message: `按参与要求求交集后共 ${basePool.length} 人满足参与资格，准备进入第二道过滤`,
+    });
     const enrichPlan = await previewLocalEnrichPlan({
       candidates: basePool,
       filters: filters.value,
@@ -1375,6 +1557,7 @@ const handleStartCollect = async (
       ignoreCache,
       signal: activeAbortController.signal,
       onRequestFailure: handleBridgeRequestFailure,
+      onLog: appendDebugLog,
       onProgress: (ev) => {
         progressInfo.value = ev;
       },
@@ -1385,6 +1568,12 @@ const handleStartCollect = async (
       enriched,
       filters.value,
     );
+
+    appendDebugLog({
+      level: "ok",
+      tag: "过滤完成",
+      message: `第二道过滤完成：满足参与要求 ${enriched.length} 人 -> 剔除 ${filteredOut.length} 人 / 免去保护 ${exempted.length} 人 / 最终有效入池 ${passed.length} 人`,
+    });
 
     pendingDetail.value = mergedPayload.detail;
     pendingTotalBeforeFilter.value = enriched.length;
@@ -1402,9 +1591,20 @@ const handleStartCollect = async (
   } catch (err) {
     if (err instanceof Error && err.name === "AbortError") {
       errorBanner.value = "已取消本次拉取操作";
+      appendDebugLog({
+        level: "warn",
+        tag: "已中止",
+        message: "本次采集/过滤流程已中止（已拉取数据已保存在本地 1 小时缓存）",
+      });
     } else {
-      errorBanner.value =
+      const msg =
         err instanceof Error ? err.message : "拉取数据失败，请稍后重试";
+      errorBanner.value = msg;
+      appendDebugLog({
+        level: "error",
+        tag: "运行异常",
+        message: msg,
+      });
     }
   } finally {
     flushFailurePromptsAsAbort();
@@ -4131,6 +4331,231 @@ const handleSanitizeIntInput = (
         </div>
       </transition>
     </teleport>
+
+    <!-- 底部限高可滚动运行调试日志面板（页脚上方） -->
+    <section class="max-w-5xl w-full mx-auto px-4 pt-2 pb-1">
+      <div class="bento-card overflow-hidden">
+        <!-- 面板顶栏 -->
+        <div
+          class="px-4 sm:px-5 py-3 border-b border-[#e3ecf9]/90 dark:border-[#24314a] bg-[#f8fbff]/80 dark:bg-[#111a2d]/70 flex flex-wrap items-center justify-between gap-2.5"
+        >
+          <div class="flex items-center gap-2.5 min-w-0">
+            <div
+              class="w-8 h-8 rounded-xl bg-gradient-to-br from-[#fb7299]/16 via-[#7c7cf6]/18 to-[#38bdf8]/20 border border-[#dce6f7] dark:border-[#2c3b59] text-[#5b6ef5] dark:text-sky-300 flex items-center justify-center shrink-0"
+            >
+              <Terminal class="w-4 h-4" />
+            </div>
+            <div class="min-w-0">
+              <div class="flex items-center gap-2 flex-wrap">
+                <h2
+                  class="text-xs sm:text-[13px] font-bold text-slate-800 dark:text-slate-100"
+                >
+                  运行调试日志
+                </h2>
+                <span
+                  class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold border"
+                  :class="
+                    isCollecting
+                      ? 'bg-[#fdebf1] dark:bg-[#fb7299]/15 text-[#d94672] dark:text-[#ff98b6] border-[#fac6d7] dark:border-[#fb7299]/35'
+                      : 'bg-slate-100/90 dark:bg-white/[0.06] text-slate-500 dark:text-slate-400 border-[#e2ebf7] dark:border-[#283652]'
+                  "
+                >
+                  <span
+                    class="w-1.5 h-1.5 rounded-full"
+                    :class="
+                      isCollecting
+                        ? 'bg-[#fb7299] animate-pulse'
+                        : 'bg-emerald-400'
+                    "
+                  />
+                  <span>{{
+                    isCollecting
+                      ? "采集中"
+                      : `${filteredDebugLogs.length}/${debugLogs.length} 条`
+                  }}</span>
+                </span>
+                <span
+                  v-if="debugLogIssueCount > 0"
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-200/80 dark:border-amber-500/35"
+                >
+                  <AlertTriangle class="w-3 h-3" />
+                  <span>{{ debugLogIssueCount }} 提示/异常</span>
+                </span>
+              </div>
+              <p
+                class="text-[10px] text-slate-400 dark:text-slate-500 truncate mt-0.5"
+              >
+                实时记录无 Cookie / 带 Cookie
+                请求状态、游标收敛、缓存命中与过滤分流（已自动脱敏）
+              </p>
+            </div>
+          </div>
+
+          <!-- 筛选与快捷工具栏 -->
+          <div class="flex items-center gap-1.5 flex-wrap">
+            <div
+              class="inline-flex items-center p-0.5 rounded-xl bg-[#edf3fb]/90 dark:bg-[#0d1424]/90 border border-[#dce6f5] dark:border-[#24324d] text-[11px]"
+            >
+              <button
+                type="button"
+                @click="debugLogFilter = 'all'"
+                class="px-2.5 py-1 rounded-[9px] font-semibold transition-all cursor-pointer"
+                :class="
+                  debugLogFilter === 'all'
+                    ? 'bg-white dark:bg-[#1c2842] text-slate-800 dark:text-slate-100 shadow-sm'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                "
+              >
+                全部
+              </button>
+              <button
+                type="button"
+                @click="debugLogFilter = 'flow'"
+                class="px-2.5 py-1 rounded-[9px] font-semibold transition-all cursor-pointer"
+                :class="
+                  debugLogFilter === 'flow'
+                    ? 'bg-white dark:bg-[#1c2842] text-slate-800 dark:text-slate-100 shadow-sm'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                "
+              >
+                流程
+              </button>
+              <button
+                type="button"
+                @click="debugLogFilter = 'api'"
+                class="px-2.5 py-1 rounded-[9px] font-semibold transition-all cursor-pointer"
+                :class="
+                  debugLogFilter === 'api'
+                    ? 'bg-white dark:bg-[#1c2842] text-sky-600 dark:text-sky-300 shadow-sm'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                "
+              >
+                接口
+              </button>
+              <button
+                type="button"
+                @click="debugLogFilter = 'issues'"
+                class="px-2.5 py-1 rounded-[9px] font-semibold transition-all cursor-pointer"
+                :class="
+                  debugLogFilter === 'issues'
+                    ? 'bg-white dark:bg-[#1c2842] text-amber-600 dark:text-amber-300 shadow-sm'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                "
+              >
+                警告
+              </button>
+            </div>
+
+            <button
+              type="button"
+              @click="debugLogAutoScroll = !debugLogAutoScroll"
+              class="px-2.5 py-1 rounded-xl text-[11px] font-semibold border transition-colors cursor-pointer"
+              :class="
+                debugLogAutoScroll
+                  ? 'bg-[#e7f1ff] dark:bg-sky-500/15 text-[#2e5ec4] dark:text-sky-300 border-[#c7dcff] dark:border-sky-500/35'
+                  : 'bg-white/70 dark:bg-white/[0.04] text-slate-500 dark:text-slate-400 border-[#dce6f5] dark:border-[#24324d]'
+              "
+              title="新日志产生时自动滚动到底部"
+            >
+              自动滚底
+            </button>
+
+            <button
+              type="button"
+              @click="handleCopyDebugLogs"
+              :disabled="filteredDebugLogs.length === 0"
+              class="btn-ghost text-[11px] px-2.5 py-1 border border-[#dce6f5] dark:border-[#24324d] disabled:opacity-40"
+              title="复制当前视图日志用于排查问题"
+            >
+              <Check
+                v-if="debugLogCopied"
+                class="w-3.5 h-3.5 text-emerald-500"
+              />
+              <Copy v-else class="w-3.5 h-3.5" />
+              <span>{{ debugLogCopied ? "已复制" : "复制" }}</span>
+            </button>
+
+            <button
+              type="button"
+              @click="handleClearDebugLogs"
+              :disabled="debugLogs.length === 0"
+              class="btn-ghost text-[11px] px-2 py-1 border border-[#dce6f5] dark:border-[#24324d] disabled:opacity-40"
+              title="清空调试日志"
+            >
+              <Trash2 class="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              @click="debugLogCollapsed = !debugLogCollapsed"
+              class="btn-ghost text-[11px] px-2 py-1 border border-[#dce6f5] dark:border-[#24324d]"
+              :title="debugLogCollapsed ? '展开调试日志' : '收起调试日志'"
+            >
+              <ChevronDown v-if="debugLogCollapsed" class="w-3.5 h-3.5" />
+              <ChevronUp v-else class="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <!-- 限高可滚动日志视口 -->
+        <div v-show="!debugLogCollapsed" class="p-3 sm:p-3.5">
+          <div
+            ref="debugLogScrollEl"
+            class="debug-log-scroll h-56 sm:h-64 overflow-y-auto rounded-2xl border border-[#e3ecf9]/90 dark:border-[#1f2d47] bg-[#f7faff]/95 dark:bg-[#0b1220]/90 p-2.5 sm:p-3 font-mono text-[11px] leading-[1.65]"
+          >
+            <div
+              v-if="filteredDebugLogs.length === 0"
+              class="h-full flex flex-col items-center justify-center text-center gap-2 text-slate-400 dark:text-slate-500 px-4"
+            >
+              <div
+                class="w-9 h-9 rounded-2xl bg-white/80 dark:bg-white/[0.04] border border-[#e2ebf7] dark:border-[#22314d] flex items-center justify-center"
+              >
+                <Terminal class="w-4 h-4 opacity-75" />
+              </div>
+              <p class="text-[11px] font-sans">
+                {{
+                  debugLogs.length === 0
+                    ? "等待任务触发 · 请求模式（无Cookie/带Cookie）、分页游标、缓存命中与过滤分流将实时记录在此喵~"
+                    : "当前筛选条件下暂无匹配日志，可切换上方「全部」查看完整记录~"
+                }}
+              </p>
+            </div>
+
+            <div v-else class="space-y-1">
+              <div
+                v-for="item in filteredDebugLogs"
+                :key="item.id"
+                class="flex items-start gap-2 rounded-lg px-2 py-1 transition-colors"
+                :class="
+                  item.level === 'error'
+                    ? 'bg-rose-50/75 dark:bg-rose-500/[0.08] hover:bg-rose-50 dark:hover:bg-rose-500/[0.12]'
+                    : item.level === 'warn'
+                      ? 'bg-amber-50/60 dark:bg-amber-500/[0.06] hover:bg-amber-50/90 dark:hover:bg-amber-500/[0.1]'
+                      : 'hover:bg-white/85 dark:hover:bg-white/[0.04]'
+                "
+              >
+                <span
+                  class="text-[10px] text-slate-400 dark:text-slate-500 tabular-nums shrink-0 pt-[1px]"
+                >
+                  {{ formatLogTime(item.ts) }}
+                </span>
+                <span
+                  class="px-1.5 py-0.5 rounded-md text-[10px] font-sans font-semibold border shrink-0 leading-none mt-[2px]"
+                  :class="getLogBadgeClass(item.level)"
+                >
+                  {{ item.tag }}
+                </span>
+                <span
+                  class="text-slate-700 dark:text-slate-200 break-words min-w-0 flex-1"
+                >
+                  {{ item.message }}
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
 
     <!-- 页脚 -->
     <footer

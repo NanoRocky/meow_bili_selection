@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         猫猫小破站抽选助手 · 安全签名桥接脚本
 // @namespace    https://biliselection.nanorocky.top/
-// @version      1.11
+// @version      1.12
 // @description  严格绑定 biliselection.nanorocky.top，采用 ECDSA P-256 非对称验签 + 1 秒混淆时间戳 + 一次性 Nonce 防重放保护；全量直连 B 站接口（支持动态 / 视频 / 全局抽选与无感浏览器登录态），零后端、Cookie 永不外传
 // @author       NanoRocky
 // @license      AGPL-3.0-only
@@ -555,6 +555,35 @@
     });
   }
 
+  function emitBridgeLog(callbacks, level, tag, message) {
+    const fn = callbacks?.onLog || activeInvokeCallbacks?.onLog;
+    if (typeof fn !== "function") return;
+    try {
+      fn({ level, tag, message, ts: Date.now() });
+    } catch {
+      // 忽略页面日志回调异常，绝不干扰主采集链路
+    }
+  }
+
+  /** 将 B 站接口 URL 脱敏整理为简短易读摘要（隐藏 WBI 签名串与冗长参数） */
+  function formatShortApiUrl(rawUrl) {
+    try {
+      const u = new URL(rawUrl);
+      const brief = [];
+      for (const k of ["id", "bvid", "aid", "mid", "host_mid", "vmid", "target_id", "oid", "pn", "page", "ruid", "roomid", "web_location"]) {
+        const v = u.searchParams.get(k);
+        if (v !== null && v !== "") brief.push(`${k}=${v}`);
+      }
+      const fids = u.searchParams.get("fids");
+      if (fids) brief.push(`fids=${fids.split(",").length}人`);
+      const uids = u.searchParams.get("uids");
+      if (uids) brief.push(`uids=${uids.split(",").length}人`);
+      return brief.length > 0 ? `${u.pathname}?${brief.join("&")}` : u.pathname;
+    } catch {
+      return String(rawUrl || "").slice(0, 80);
+    }
+  }
+
   /** 单次原始 GM HTTP JSON 请求（附带安全看门狗超时、onabort 与取消中断保护，绝不永久挂起） */
   async function rawGmGetJson(url, options = {}) {
     const auth = normalizeAuth(options.auth);
@@ -569,6 +598,10 @@
     }
     const useGuestBuvid = options.useGuestBuvid !== false;
     const isAborted = options.isAborted;
+    const cbs = options.callbacks;
+    const authTag = auth.mode === "guest" ? "无Cookie" : "带Cookie";
+    const shortPath = formatShortApiUrl(url);
+    const startedAt = Date.now();
 
     if (typeof isAborted === "function" && isAborted()) {
       throw createAbortError();
@@ -638,7 +671,14 @@
           "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         },
         onload: (res) => {
+          const costMs = Date.now() - startedAt;
           if (res.status < 200 || res.status >= 300) {
+            emitBridgeLog(
+              cbs,
+              res.status === 412 ? "warn" : "error",
+              "API",
+              `[${authTag}] ${shortPath} -> HTTP ${res.status} (${costMs}ms)`,
+            );
             const err = new Error(
               res.status === 412
                 ? "B 站触发频控拦截 (HTTP 412 Precondition Failed)"
@@ -649,19 +689,45 @@
             return;
           }
           try {
-            finish(resolve, JSON.parse(res.responseText));
+            const parsed = JSON.parse(res.responseText);
+            const code = typeof parsed?.code === "number" ? parsed.code : 0;
+            emitBridgeLog(
+              cbs,
+              code === 0 ? "api" : "warn",
+              "API",
+              `[${authTag}] ${shortPath} -> HTTP ${res.status} code=${code}${code !== 0 && (parsed?.message || parsed?.msg) ? ` (${parsed.message || parsed.msg})` : ""} (${costMs}ms)`,
+            );
+            finish(resolve, parsed);
           } catch {
+            emitBridgeLog(
+              cbs,
+              "error",
+              "API",
+              `[${authTag}] ${shortPath} -> JSON 解析失败 HTTP ${res.status} (${costMs}ms)`,
+            );
             const err = new Error(`解析 B 站 JSON 失败 (HTTP ${res.status})`);
             err.httpStatus = res.status;
             finish(reject, err);
           }
         },
         onerror: () => {
+          emitBridgeLog(
+            cbs,
+            "error",
+            "API",
+            `[${authTag}] ${shortPath} -> 网络异常 (${Date.now() - startedAt}ms)`,
+          );
           const err = new Error("请求 B 站接口网络异常");
           err.httpStatus = 0;
           finish(reject, err);
         },
         ontimeout: () => {
+          emitBridgeLog(
+            cbs,
+            "warn",
+            "API",
+            `[${authTag}] ${shortPath} -> 请求超时 (${Date.now() - startedAt}ms)`,
+          );
           const err = new Error("请求 B 站接口超时");
           err.httpStatus = 0;
           finish(reject, err);
@@ -774,6 +840,12 @@
         last412NoticeAt = Date.now();
         // 支持由上层显式开启“412 快速降级切换备用接口”（如 detail/forward 遇 412 立即切换至官方 detail/reaction）
         if (options.fallbackOn412) {
+          emitBridgeLog(
+            cbs,
+            "warn",
+            "自动降级",
+            `${apiLabel}命中 412，立即切换至备用官方接口，跳过等待`,
+          );
           return {
             __meow412Fallback: true,
             code: typeof biliCode === "number" ? biliCode : -412,
@@ -800,6 +872,12 @@
             : autoRetry === 1
               ? 1500
               : 3500;
+        emitBridgeLog(
+          cbs,
+          "warn",
+          "自动重试",
+          `${apiLabel}失败（${failureMsg}），等待 ${Math.round(waitMs / 1000)}s 后第 ${autoRetry}/${maxAutoRetries} 次自动重试`,
+        );
 
         if (waitMs >= 3000 && onProgress) {
           await sleepWithCountdown(waitMs, {
@@ -879,7 +957,12 @@
     const apiLabel = options.apiLabel || inferApiLabelFromUrl(url);
     const cbs = options.callbacks || activeInvokeCallbacks || {};
     return await executeRequestWithRetry(
-      () => rawGmGetJson(url, { ...options, isAborted: cbs.isAborted }),
+      () =>
+        rawGmGetJson(url, {
+          ...options,
+          callbacks: cbs,
+          isAborted: cbs.isAborted,
+        }),
       { ...options, callbacks: cbs, apiLabel },
     );
   }
@@ -962,6 +1045,7 @@
         const sep = baseUrl.includes("?") ? "&" : "?";
         return await rawGmGetJson(`${baseUrl}${sep}${q}`, {
           ...options,
+          callbacks: cbs,
           isAborted: cbs.isAborted,
         });
       },
@@ -1449,6 +1533,12 @@
           parsedCursor &&
           Number(parsedCursor.repost) === -1
         ) {
+          emitBridgeLog(
+            callbacks,
+            "ok",
+            "转发采集",
+            `detail/reaction 第 ${page} 页游标返回 repost=-1，转发名单已到尽头并提前收敛（共去重 ${repostsMap.size} 人${forwardHint ? `，动态总转发显示 ${forwardHint}` : ""}）`,
+          );
           reactionReachedEnd = true;
           break;
         }
@@ -1458,6 +1548,12 @@
           parsedCursor &&
           Number(parsedCursor.like) === -1
         ) {
+          emitBridgeLog(
+            callbacks,
+            "ok",
+            "点赞采集",
+            `detail/reaction 第 ${page} 页游标返回 like=-1，点赞名单已提前收敛（共去重 ${likesMap.size} 人）`,
+          );
           reactionReachedEnd = true;
           break;
         }
@@ -3495,6 +3591,12 @@
 
     // 游客态命中 -352 时，先轮换全新游客 buvid3 重试一次
     if (json?.code === -352) {
+      emitBridgeLog(
+        callbacks,
+        "warn",
+        "名片风控",
+        `UID ${cleanUid} 游客名片命中 -352，正在刷新游客 buvid3 重试...`,
+      );
       await ensureGuestBuvid3(true);
       json = await gmGetJson(cardUrl, {
         auth: guestAuth,
@@ -3518,6 +3620,12 @@
 
     // 若 /card 仍返回 -352，自动切换至已验证可用的备用双接口：relation/stat（关注/粉丝数）+ space/wbi/acc/info（等级）
     if (json?.code === -352) {
+      emitBridgeLog(
+        callbacks,
+        "warn",
+        "名片降级",
+        `UID ${cleanUid} 轮换后 /card 仍 -352，自动切换至 relation/stat（无Cookie）+ space/wbi/acc/info 兜底`,
+      );
       const statEnv = await gmGetJson(
         `https://api.bilibili.com/x/relation/stat?vmid=${cleanUid}&web_location=${WEB_LOCATION_SPACE}`,
         {
