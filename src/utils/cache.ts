@@ -1,8 +1,8 @@
 /**
  * ============================================================================
- * 本地 IndexedDB 1 小时规范化缓存中心 (v2 · 6 表协同)
+ * 本地 IndexedDB 24 小时规范化缓存中心 (v2 · 6 表协同)
  * ============================================================================
- * 【精确缓存策略（全部统一 1 小时有效）】
+ * 【精确缓存策略（全部统一 24 小时有效）】
  * 1. dynamics     ：按稿件键（dynamic:xxx / video:BVxxx / global:uid）存目标详情与互动维度
  *                   （comments / danmaku / reposts / likes）及合并副本；
  * 2. upPools      ：按 upMid 全局共享存储 UP 主身份维度（guards / fansClub / followers），
@@ -23,7 +23,7 @@ import type {
   FetchDimension,
 } from "../types/lottery";
 
-export const CACHE_TTL_MS = 60 * 60 * 1000; // 严格 1 小时有效期
+export const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 严格 24 小时有效期
 
 const DB_NAME = "meow_bili_selection_cache_v1";
 const DB_VERSION = 3;
@@ -176,7 +176,7 @@ function isFresh(fetchedAt: number, now = Date.now()): boolean {
   return now - fetchedAt < CACHE_TTL_MS;
 }
 
-/** 读取指定 UP 主的共享身份维度缓存（舰长 / 粉丝团 / 粉丝列表，1 小时有效） */
+/** 读取指定 UP 主的共享身份维度缓存（舰长 / 粉丝团 / 粉丝列表，24 小时有效） */
 export async function getCachedUpPool(
   upMid: string,
 ): Promise<CachedUpPoolRecord | null> {
@@ -246,7 +246,7 @@ export async function getCachedDynamic(
   }
 }
 
-/** 计算当前所选维度中，哪些在本地缓存里缺失或已过 1 小时 */
+/** 计算当前所选维度中，哪些在本地缓存里缺失或已过 24 小时 */
 export function findMissingDimensions(
   cached: CachedDynamicRecord | null,
   requiredDims: FetchDimension[],
@@ -256,7 +256,7 @@ export function findMissingDimensions(
 }
 
 /**
- * 将新采集的结果增量合并（或全量覆盖）写入本地 1 小时缓存：
+ * 将新采集的结果增量合并（或全量覆盖）写入本地 24 小时缓存：
  * - 同步写入 dynamics（目标维度）、upPools（UP 共享身份池）、
  *   userMedals（所有已知与补查到的灯牌正负结论）与 userRelations（关注正负结论）。
  */
@@ -309,7 +309,7 @@ export async function mergeCachedDynamic(
         });
       }
 
-      // 2. 将所有粉丝团、舰长、评论勋章及 MedalWall 正负结果批量落盘到 userMedals（1 小时有效）
+      // 2. 将所有粉丝团、舰长、评论勋章及 MedalWall 正负结果批量落盘到 userMedals（24 小时有效）
       const now = Date.now();
       const medalMap = new Map<string, CachedUserMedal>();
 
@@ -431,7 +431,7 @@ export async function mergeCachedDynamic(
   return next;
 }
 
-/** 批量读取指定 UP 主下，一批 UID 的灯牌正负缓存（仅返回 1 小时内有效记录） */
+/** 批量读取指定 UP 主下，一批 UID 的灯牌正负缓存（仅返回 24 小时内有效记录） */
 export async function getCachedUserMedalsMap(
   upMid: string,
   uids: string[],
@@ -453,7 +453,7 @@ export async function getCachedUserMedalsMap(
   return out;
 }
 
-/** 批量读取指定 UP 主下，一批 UID 的关注正负缓存（仅返回 1 小时内有效记录） */
+/** 批量读取指定 UP 主下，一批 UID 的关注正负缓存（仅返回 24 小时内有效记录） */
 export async function getCachedUserRelationsMap(
   upMid: string,
   uids: string[],
@@ -478,7 +478,7 @@ export async function getCachedUserRelationsMap(
   return out;
 }
 
-/** 写入单条关注核验缓存（正负均缓存 1 小时） */
+/** 写入单条关注核验缓存（正负均缓存 24 小时） */
 export async function saveCachedUserRelation(
   rec: CachedUserRelation,
 ): Promise<void> {
@@ -489,7 +489,7 @@ export async function saveCachedUserRelation(
   }
 }
 
-/** 写入单条用户灯牌缓存（正负均缓存 1 小时） */
+/** 写入单条用户灯牌缓存（正负均缓存 24 小时） */
 export async function saveCachedUserMedal(rec: CachedUserMedal): Promise<void> {
   try {
     await idbPut(STORE_USER_MEDALS, rec);
@@ -504,7 +504,18 @@ export function getCacheRemainingMinutes(fetchedAt: number): number {
   return Math.ceil(remainMs / 60_000);
 }
 
-/** 读取缓存的用户名片（1 小时有效） */
+/** 格式化缓存剩余有效期（≥ 60 分钟按「X 小时 Y 分钟」展示） */
+export function formatCacheRemaining(fetchedAt: number): string {
+  const totalMinutes = getCacheRemainingMinutes(fetchedAt);
+  if (totalMinutes >= 60) {
+    const hours = Math.floor(totalMinutes / 60);
+    const mins = totalMinutes % 60;
+    return mins > 0 ? `${hours} 小时 ${mins} 分钟` : `${hours} 小时`;
+  }
+  return `${totalMinutes} 分钟`;
+}
+
+/** 读取缓存的用户名片（24 小时有效） */
 export async function getCachedUserCard(
   uid: string,
 ): Promise<CachedUserCard | null> {
@@ -525,7 +536,7 @@ export async function saveCachedUserCard(card: CachedUserCard): Promise<void> {
   }
 }
 
-/** 读取缓存的用户近 5 条动态（1 小时有效） */
+/** 读取缓存的用户近 5 条动态（24 小时有效） */
 export async function getCachedUserDynamics(
   uid: string,
 ): Promise<CachedUserDynamics | null> {

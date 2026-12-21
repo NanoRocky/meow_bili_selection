@@ -8,7 +8,7 @@
  *   ECDSA P-256 非对称验签 + 1 秒混淆时间戳 + 一次性 Nonce 防重放保护；
  * - 支持三种抽选模式：动态抽选 / 视频抽选（评论/弹幕/转发/点赞/关注/舰长/粉丝团）/ 全局抽选（舰长/粉丝团/粉丝）；
  * - 支持无感调用浏览器已登录 B 站 Cookie 开关或手动临时填写 Cookie，全部在本机直连执行；
- * - 完整保留：动态/固定人数、抽选粉丝团等级门槛、本地过滤 + 舰长/粉丝团免去条件、1 小时缓存与一键「重新载入」。
+ * - 完整保留：动态/固定人数、抽选粉丝团等级门槛、本地过滤 + 舰长/粉丝团免去条件、24 小时缓存与一键「重新载入」。
  */
 import {
   ref,
@@ -95,10 +95,10 @@ import {
 import {
   clearAllLocalCache,
   findMissingDimensions,
+  formatCacheRemaining,
   getCachedDynamic,
   getCachedUserMedalsMap,
   getCachedUserRelationsMap,
-  getCacheRemainingMinutes,
   mergeCachedDynamic,
   type CachedDynamicRecord,
 } from "./utils/cache";
@@ -612,7 +612,7 @@ const stageWinnerCount = ref(1);
 const handleClearCache = async () => {
   await clearAllLocalCache();
   cachedPreview.value = null;
-  cacheNotice.value = "已清空全部本地 1 小时缓存喵~";
+  cacheNotice.value = "已清空全部本地 24 小时缓存喵~";
   setTimeout(() => {
     cacheNotice.value = "";
   }, 2600);
@@ -848,7 +848,7 @@ const handleCancelCollect = () => {
 /**
  * 核心本机流程（兼容动态 / 视频 / 全局三种抽选模式）：
  * 1. 校验目标输入、Cookie 必填项与安全签名桥接脚本；
- * 2. ignoreCache = false 时按需增量复用 1 小时缓存；ignoreCache = true（「重新载入」）忽略全部缓存重拉；
+ * 2. ignoreCache = false 时按需增量复用 24 小时缓存；ignoreCache = true（「重新载入」）忽略全部缓存重拉；
  * 3. 本机按参与要求 + 粉丝团等级求交集；
  * 4. 本机富化过滤字段（免去条件命中者跳过查询）+ 执行过滤与免去规则；
  * 5. 弹出审核确认窗口。
@@ -1006,7 +1006,7 @@ const handleStartCollect = async (
     message: skipOwnerConfirm
       ? ignoreCache
         ? "正在忽略缓存，准备重新拉取全部数据..."
-        : "正在检查本地 1 小时缓存..."
+        : "正在检查本地 24 小时缓存..."
       : "正在核验当前登录 B 站账号与目标内容归属...",
     current: 0,
   };
@@ -1218,11 +1218,11 @@ const handleStartCollect = async (
       appendDebugLog({
         level: "cache",
         tag: "缓存命中",
-        message: `目标 ${resolvedCacheKey} 所选维度全部命中本地 1 小时缓存，0 请求秒速加载`,
+        message: `目标 ${resolvedCacheKey} 所选维度全部命中本地 24 小时缓存，0 请求秒速加载`,
       });
       progressInfo.value = {
         stage: "done",
-        message: "全部所选维度均命中本地 1 小时缓存，0 请求秒速加载！",
+        message: "全部所选维度均命中本地 24 小时缓存，0 请求秒速加载！",
         current: 1,
         total: 1,
       };
@@ -1389,7 +1389,7 @@ const handleStartCollect = async (
       }
     }
 
-    // 若开启了「关注」且为 UP 本人快速通道，自动回填 1 小时 userRelations 缓存并对新增未查候选人增量批量补验
+    // 若开启了「关注」且为 UP 本人快速通道，自动回填 24 小时 userRelations 缓存并对新增未查候选人增量批量补验
     if (useFastFollowersNow && mergedPayload.detail.upMid) {
       const candidateForFastRel = new Set<string>();
       for (const dim of [
@@ -1493,7 +1493,7 @@ const handleStartCollect = async (
       includeUpOwner: requirements.value.includeUpOwner,
     });
 
-    // 非本人 UP 且开启了「关注」且粉丝列表被 B 站截断前 100 时，补充核查候选人公开关注列表（正负结果缓存 1 小时）
+    // 非本人 UP 且开启了「关注」且粉丝列表被 B 站截断前 100 时，补充核查候选人公开关注列表（正负结果缓存 24 小时）
     if (
       reqDims.includes("followers") &&
       mergedPayload.dimensions.followers?.truncated &&
@@ -1701,7 +1701,8 @@ const handleStartCollect = async (
       appendDebugLog({
         level: "warn",
         tag: "已中止",
-        message: "本次采集/过滤流程已中止（已拉取数据已保存在本地 1 小时缓存）",
+        message:
+          "本次采集/过滤流程已中止（已拉取数据已保存在本地 24 小时缓存）",
       });
     } else {
       const msg =
@@ -1914,7 +1915,7 @@ const handleSanitizeIntInput = (
             type="button"
             @click="handleClearCache"
             class="btn-ghost text-xs p-2"
-            title="清空本地 1 小时 IndexedDB 缓存"
+            title="清空本地 24 小时 IndexedDB 缓存"
           >
             <Trash2 class="w-4 h-4" />
           </button>
@@ -2050,8 +2051,7 @@ const handleSanitizeIntInput = (
                 <Database class="w-3.5 h-3.5" />
                 <span>
                   命中本地缓存（剩
-                  {{ getCacheRemainingMinutes(cachedPreview.detailFetchedAt) }}
-                  分钟）
+                  {{ formatCacheRemaining(cachedPreview.detailFetchedAt) }}）
                 </span>
               </span>
               <button
@@ -2059,7 +2059,7 @@ const handleSanitizeIntInput = (
                 :disabled="isCollecting || requiredDims.length === 0"
                 @click="handleStartCollect(true)"
                 class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-[#eef5ff] dark:bg-sky-500/15 text-[#2e5ec4] dark:text-sky-300 border border-[#c7dcff] dark:border-sky-500/35 hover:brightness-95 transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-                title="忽略全部本地 1 小时缓存，立刻重新拉取全部数据"
+                title="忽略全部本地 24 小时缓存，立刻重新拉取全部数据"
               >
                 <RefreshCw class="w-3 h-3" />
                 <span>重新载入</span>
@@ -2761,7 +2761,7 @@ const handleSanitizeIntInput = (
                 </div>
               </div>
               <p class="text-[10px] text-slate-400 dark:text-slate-500">
-                按 B 站关注时间戳实时计算，调整天数直接复用本地 1
+                按 B 站关注时间戳实时计算，调整天数直接复用本地 24
                 小时缓存，无需重拉接口
               </p>
             </div>
@@ -3829,7 +3829,7 @@ const handleSanitizeIntInput = (
               :disabled="requiredDims.length === 0"
               @click="handleStartCollect(true)"
               class="btn-ghost text-xs px-5 py-3.5 border border-[#c7dcff] dark:border-sky-500/40 bg-white/80 dark:bg-[#172236] text-[#2e5ec4] dark:text-sky-300 font-bold"
-              title="忽略全部 1 小时缓存，重新拉取最新数据"
+              title="忽略全部 24 小时缓存，重新拉取最新数据"
             >
               <RefreshCw class="w-4 h-4" />
               <span>重新载入（忽略缓存）</span>
@@ -4351,7 +4351,7 @@ const handleSanitizeIntInput = (
                   class="flex items-center justify-between pt-2 border-t border-[#e3ecf9] dark:border-[#24314a]"
                 >
                   <span class="text-slate-500 dark:text-slate-400"
-                    >已命中本地 1 小时缓存跳过</span
+                    >已命中本地 24 小时缓存跳过</span
                   >
                   <strong
                     class="text-emerald-600 dark:text-emerald-400 font-mono"
@@ -4370,7 +4370,7 @@ const handleSanitizeIntInput = (
                   >，若触发 412 将自动冷却等待重试。
                 </p>
                 <p class="opacity-90">
-                  已扫描完的用户会实时存入本地 1
+                  已扫描完的用户会实时存入本地 24
                   小时缓存，即便中途暂停下次也能自动断点续扫，不会重复请求。
                 </p>
               </div>
@@ -4491,7 +4491,7 @@ const handleSanitizeIntInput = (
                 <p v-else>
                   <strong>操作说明：</strong
                   >为保证结果透明完整，系统不会静默忽略任何失败请求。你可以选择重试当前接口、跳过当前项并继续处理剩余数据，或中止拉取（已成功拉取的数据已自动保存在本地
-                  1 小时缓存中）。
+                  24 小时缓存中）。
                 </p>
               </div>
             </div>

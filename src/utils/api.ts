@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- * 纯前端安全签名调度器（ECDSA P-256 + 1 秒混淆时间戳 · 6 表 1 小时缓存联动）
+ * 纯前端安全签名调度器（ECDSA P-256 + 1 秒混淆时间戳 · 6 表 24 小时缓存联动）
  * ============================================================================
  */
 import type {
@@ -452,7 +452,7 @@ export async function collectGlobalViaBridge(params: {
 /**
  * UP 主本人快速通道增量补验：
  * 当本次复用了旧缓存但新增了互动/身份候选人时，仅对尚未缓存关注结论的新增 UID
- * 按 20 人/批调用 verifyFollowersBatch，并写入本地 1 小时 userRelations 缓存。
+ * 按 20 人/批调用 verifyFollowersBatch，并写入本地 24 小时 userRelations 缓存。
  */
 export async function syncOwnerFollowersFastIntoPayload(params: {
   payload: CollectResponsePayload;
@@ -599,7 +599,7 @@ export async function syncOwnerFollowersFastIntoPayload(params: {
   return { usedRelationCache, fetchedCount };
 }
 
-/** 非本人 UP 场景下补充核验候选人公开关注列表（带 1 小时正负结果缓存、自动重试与失败弹窗决策） */
+/** 非本人 UP 场景下补充核验候选人公开关注列表（带 24 小时正负结果缓存、自动重试与失败弹窗决策） */
 export async function checkCandidateFollowsViaBridge(
   uid: string,
   targetUpMid: string,

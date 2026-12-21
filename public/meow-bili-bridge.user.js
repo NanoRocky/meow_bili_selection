@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         猫猫小破站抽选助手 · 安全签名桥接脚本
 // @namespace    https://biliselection.nanorocky.top/
-// @version      1.13
+// @version      1.14
 // @description  严格绑定 biliselection.nanorocky.top，采用 ECDSA P-256 非对称验签 + 1 秒混淆时间戳 + 一次性 Nonce 防重放保护；全量直连 B 站接口（支持动态 / 视频 / 全局抽选与无感浏览器登录态），零后端、Cookie 永不外传
 // @author       NanoRocky
 // @license      AGPL-3.0-only
@@ -1807,7 +1807,7 @@
               guardLevel: guardLv,
             });
           } else {
-            // 明确缓存「没有该 UP 主的灯牌」，1 小时内绝不重复查 MedalWall
+            // 明确缓存「没有该 UP 主的灯牌」，24 小时内绝不重复查 MedalWall
             checkedMedals.push({
               uid,
               hasMedal: false,
@@ -2939,11 +2939,10 @@
       total: 1,
     });
 
-    const viewQuery = `${
-      bvid
+    const viewQuery = `${bvid
         ? `bvid=${encodeURIComponent(bvid)}`
         : `aid=${encodeURIComponent(aidInput)}`
-    }&web_location=${WEB_LOCATION_VIDEO}`;
+      }&web_location=${WEB_LOCATION_VIDEO}`;
     // 实测公开视频详情不依赖登录态，优先走无 Cookie 游客态；仅当需登录可见稿件时再兜底登录态
     let viewEnv = await gmGetJson(
       `https://api.bilibili.com/x/web-interface/view?${viewQuery}`,

@@ -114,7 +114,7 @@ export interface CollectResponsePayload {
   detail: DynamicMeta;
   dimensions: Partial<Record<FetchDimension, DimensionResult>>;
   warnings: string[];
-  /** 本次 MedalWall 补查得到的灯牌正负记录（含明确没有灯牌的用户，写入本地 1 小时缓存） */
+  /** 本次 MedalWall 补查得到的灯牌正负记录（含明确没有灯牌的用户，写入本地 24 小时缓存） */
   checkedMedals?: Array<{
     uid: string;
     hasMedal: boolean;
@@ -123,7 +123,7 @@ export interface CollectResponsePayload {
     medalLighted: boolean;
     guardLevel: number;
   }>;
-  /** 本次 acc/relation 精准核验得到的关注正负记录（含明确未关注的用户，写入本地 1 小时缓存） */
+  /** 本次 acc/relation 精准核验得到的关注正负记录（含明确未关注的用户，写入本地 24 小时缓存） */
   checkedRelations?: Array<{
     uid: string;
     followed: boolean;
@@ -138,7 +138,7 @@ export interface CollectProgressEvent {
   total?: number;
 }
 
-/** 本机油猴脚本抓取的用户基础名片（1 小时缓存） */
+/** 本机油猴脚本抓取的用户基础名片（24 小时缓存） */
 export interface CachedUserCard {
   uid: string;
   level: number | null;
@@ -161,7 +161,7 @@ export interface UserRecentDynamicItem {
   hasOfficialLottery: boolean;
 }
 
-/** 本机油猴脚本抓取的用户近 5 条动态（1 小时缓存） */
+/** 本机油猴脚本抓取的用户近 5 条动态（24 小时缓存） */
 export interface CachedUserDynamics {
   uid: string;
   items: UserRecentDynamicItem[];
