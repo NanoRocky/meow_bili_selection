@@ -29,7 +29,7 @@
     "package-update": "npm-check-updates -u && pnpm update --latest --save-exact"
   },
   "dependencies": {
-    "@lucide/vue": "^1.94.0",
+    "@lucide/vue": "^1.96.0",
     "vue": "^3.5.48"
   },
   "devDependencies": {
@@ -40,7 +40,7 @@
     "prettier": "^3.10.3",
     "typescript": "7.1.2",
     "unocss": "^66.14.0",
-    "vite": "^8.4.4",
-    "vue-tsc": "^3.4.3"
+    "vite": "^8.4.5",
+    "vue-tsc": "^3.4.4"
   }
 }

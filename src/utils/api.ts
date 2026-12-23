@@ -25,7 +25,8 @@ import {
   getCachedUserDynamics,
   getCachedUserMedalsMap,
   getCachedUserRelationsMap,
-  saveCachedUserCard,
+  mergeCachedUserCardsBatch,
+  mergeCachedUserMedalsBatch,
   saveCachedUserDynamics,
   saveCachedUserMedal,
   saveCachedUserRelation,
@@ -631,6 +632,7 @@ export async function checkCandidateFollowsViaBridge(
   const guarded = await callBridgeTaskWithGuard<{
     status: "followed" | "not_followed" | "private" | "unknown";
     followTime?: number;
+    following?: number;
   }>({
     method: "checkCandidateFollowsUp",
     payload: { uid, targetUpMid, auth },
@@ -646,6 +648,9 @@ export async function checkCandidateFollowsViaBridge(
     return { status: "unknown", fromCache: false, skipped: true };
   }
   const res = guarded.data;
+  if (typeof res.following === "number" && Number.isFinite(res.following)) {
+    await mergeCachedUserCardsBatch([{ uid, following: res.following }]);
+  }
   if (res.status === "followed" || res.status === "not_followed") {
     await saveCachedUserRelation({
       key: `${targetUpMid}:${uid}`,
@@ -671,6 +676,7 @@ export async function syncMedalCacheIntoPayload(params: {
   payload: CollectResponsePayload;
   candidateUids: string[];
   needMedalCheck: boolean;
+  requireLighted?: boolean;
   auth: LocalAuthConfig;
   ignoreCache?: boolean;
   onProgress?: (ev: CollectProgressEvent) => void;
@@ -682,6 +688,7 @@ export async function syncMedalCacheIntoPayload(params: {
     payload,
     candidateUids,
     needMedalCheck,
+    requireLighted = false,
     auth,
     ignoreCache = false,
     onProgress,
@@ -710,30 +717,45 @@ export async function syncMedalCacheIntoPayload(params: {
   for (const uid of candidateUids) {
     const cached = cachedMedals.get(uid);
     if (cached) {
-      usedMedalCache = true;
-      if (cached.hasMedal) {
-        const prev = clubMap.get(uid);
-        clubMap.set(uid, {
-          uid,
-          uname: prev?.uname || `UID_${uid}`,
-          avatar: prev?.avatar || "",
-          medalLevel: Math.max(prev?.medalLevel ?? 0, cached.medalLevel),
-          medalName: cached.medalName || prev?.medalName,
-          medalLighted: Boolean(
-            prev?.medalLighted || cached.medalLighted || cached.guardLevel > 0,
-          ),
-          guardLevel: Math.max(prev?.guardLevel ?? 0, cached.guardLevel),
-        });
+      const lightingUnknownAndNeeded =
+        requireLighted &&
+        cached.hasMedal &&
+        cached.guardLevel === 0 &&
+        cached.medalLighted === null;
+      if (!lightingUnknownAndNeeded) {
+        usedMedalCache = true;
+        if (cached.hasMedal) {
+          const prev = clubMap.get(uid);
+          const resolvedLighted =
+            prev?.medalLighted === true ||
+            cached.guardLevel > 0 ||
+            cached.medalLighted === true
+              ? true
+              : cached.medalLighted === false
+                ? false
+                : prev?.medalLighted;
+          clubMap.set(uid, {
+            uid,
+            uname: prev?.uname || `UID_${uid}`,
+            avatar: prev?.avatar || "",
+            medalLevel: Math.max(prev?.medalLevel ?? 0, cached.medalLevel),
+            medalName: cached.medalName || prev?.medalName,
+            ...(resolvedLighted !== undefined
+              ? { medalLighted: resolvedLighted }
+              : {}),
+            guardLevel: Math.max(prev?.guardLevel ?? 0, cached.guardLevel),
+          });
+        }
+        continue;
       }
-      continue;
     }
 
-    // 若已在 fansClub 榜单里且已知精确等级与点亮状态，则无需补查
+    // 若已在 fansClub 榜单里且已知精确等级（且不缺所需点亮状态），则无需补查
     const inClub = clubMap.get(uid);
     if (
       inClub &&
       (inClub.medalLevel ?? 0) > 0 &&
-      inClub.medalLighted !== undefined
+      (!requireLighted || inClub.medalLighted !== undefined)
     ) {
       continue;
     }
@@ -759,6 +781,17 @@ export async function syncMedalCacheIntoPayload(params: {
         medalName: string;
         medalLighted: boolean;
         guardLevel: number;
+        uname?: string;
+        avatar?: string;
+        extraMedals?: Array<{
+          upMid: string;
+          uid: string;
+          hasMedal: boolean;
+          medalLevel: number;
+          medalName: string;
+          medalLighted: boolean | null;
+          guardLevel: number;
+        }>;
       }>({
         method: "fetchUserMedalWall",
         payload: { uid, targetUpMid: upMid, auth },
@@ -774,6 +807,7 @@ export async function syncMedalCacheIntoPayload(params: {
         skippedCount += 1;
       } else {
         const res = guarded.data;
+        const nowTs = Date.now();
         // B 站 MedalWall 对已熄灭灯牌也会返回 is_light=1；
         // 若用户未出现在活跃点亮榜 fansClub 中且非大航海，则可判定为已熄灭状态
         const resolvedLighted =
@@ -792,14 +826,37 @@ export async function syncMedalCacheIntoPayload(params: {
           medalName: res.medalName,
           medalLighted: res.hasMedal ? resolvedLighted : false,
           guardLevel: res.guardLevel,
-          fetchedAt: Date.now(),
+          fetchedAt: nowTs,
         });
+        if (Array.isArray(res.extraMedals) && res.extraMedals.length > 0) {
+          await mergeCachedUserMedalsBatch(
+            res.extraMedals.map((em) => ({
+              key: `${em.upMid}:${em.uid}`,
+              upMid: em.upMid,
+              uid: em.uid,
+              hasMedal: em.hasMedal,
+              medalLevel: em.medalLevel,
+              medalName: em.medalName,
+              medalLighted: em.medalLighted,
+              guardLevel: em.guardLevel,
+              fetchedAt: nowTs,
+            })),
+          );
+        }
+        if (res.uname || res.avatar) {
+          await mergeCachedUserCardsBatch([
+            { uid, uname: res.uname, avatar: res.avatar },
+          ]);
+        }
         if (res.hasMedal) {
           const prev = clubMap.get(uid);
           clubMap.set(uid, {
             uid,
-            uname: prev?.uname || `UID_${uid}`,
-            avatar: prev?.avatar || "",
+            uname:
+              prev?.uname && !prev.uname.startsWith("UID_")
+                ? prev.uname
+                : res.uname || prev?.uname || `UID_${uid}`,
+            avatar: prev?.avatar || res.avatar || "",
             medalLevel: Math.max(prev?.medalLevel ?? 0, res.medalLevel),
             medalName: res.medalName || prev?.medalName,
             medalLighted: Boolean(
@@ -1164,7 +1221,14 @@ export async function enrichCandidatesLocally(params: {
     } else {
       const resolvedUids = new Set<string>();
       const skippedSet = new Set<string>(guardedBatch.data.skippedUids ?? []);
-      const nowTs = Date.now();
+      const batchCardDrafts: Array<{
+        uid: string;
+        level: number | null;
+        following: number | null;
+        follower: number | null;
+        avatar: string;
+        uname: string;
+      }> = [];
 
       for (const item of guardedBatch.data.items ?? []) {
         const target = userByUid.get(item.uid);
@@ -1176,15 +1240,17 @@ export async function enrichCandidatesLocally(params: {
           target.uname = item.uname;
         }
         const prevFollow = existingCardCacheMap.get(item.uid);
-        await saveCachedUserCard({
+        batchCardDrafts.push({
           uid: item.uid,
           level: item.level ?? target.level,
           following: prevFollow?.following ?? target.following ?? null,
           follower: prevFollow?.follower ?? target.follower ?? null,
           avatar: target.avatar,
           uname: target.uname,
-          fetchedAt: nowTs,
         });
+      }
+      if (batchCardDrafts.length > 0) {
+        await mergeCachedUserCardsBatch(batchCardDrafts);
       }
 
       skippedCardCount += skippedSet.size;
@@ -1241,13 +1307,18 @@ export async function enrichCandidatesLocally(params: {
         if ((!user.uname || user.uname.startsWith("UID_")) && res.uname) {
           user.uname = res.uname;
         }
-        user.following = res.following;
-        user.follower = res.follower;
-        await saveCachedUserCard({
-          ...res,
-          level: res.level ?? user.level,
-          fetchedAt: Date.now(),
-        });
+        if (res.following !== null) user.following = res.following;
+        if (res.follower !== null) user.follower = res.follower;
+        await mergeCachedUserCardsBatch([
+          {
+            uid: res.uid,
+            level: res.level ?? user.level,
+            following: res.following,
+            follower: res.follower,
+            avatar: user.avatar,
+            uname: user.uname,
+          },
+        ]);
       }
 
       const cardDone = i + 1;

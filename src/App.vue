@@ -401,7 +401,10 @@ watch(
 );
 
 const missingDimsHint = computed<FetchDimension[]>(() => {
-  return findMissingDimensions(cachedPreview.value, allNeededDims.value);
+  return findMissingDimensions(cachedPreview.value, allNeededDims.value, {
+    allowPartialFollowers:
+      fastFollowerCheck.value && !needsFullFollowersScan.value,
+  });
 });
 
 const COOKIE_REQUIRED_DIMS: readonly FetchDimension[] = [
@@ -928,7 +931,11 @@ const handleStartCollect = async (
     ? null
     : await getCachedDynamic(resolvedCacheKey);
   const allDims = allNeededDims.value;
-  const missingDims = findMissingDimensions(existingCache, allDims);
+  const allowPartialFollowersCache =
+    fastFollowerCheck.value && !needsFullFollowersScan.value;
+  const missingDims = findMissingDimensions(existingCache, allDims, {
+    allowPartialFollowers: allowPartialFollowersCache,
+  });
 
   // 如果之前缓存的 followers 是非本人 UP 截断版，且用户刚切成了该 UP 本人的 Cookie，自动补拉 followers
   const needsFollowerUpgrade = Boolean(
@@ -1138,7 +1145,8 @@ const handleStartCollect = async (
       (ignoreCache ||
         effectiveMissingDims.includes("followers") ||
         effectiveMissingDims.length > 0 ||
-        existingCache?.dimensions.followers?.truncated),
+        existingCache?.dimensions.followers?.truncated ||
+        existingCache?.dimensions.followers?.partialCandidateScoped),
     );
 
     if (willFetchFollowers) {
@@ -1250,6 +1258,12 @@ const handleStartCollect = async (
       const knownUids = Array.from(knownUidSet);
       let cachedMedalUids: string[] = [];
       let cachedRelationUids: string[] = [];
+      const needLightedMedal = Boolean(
+        (requirements.value.fansClub &&
+          requirements.value.fansClubRequireLighted) ||
+        (filters.value.exemptFansClub &&
+          filters.value.exemptFansClubRequireLighted),
+      );
       if (
         !ignoreCache &&
         existingCache?.detail?.upMid &&
@@ -1259,7 +1273,17 @@ const handleStartCollect = async (
           getCachedUserMedalsMap(existingCache.detail.upMid, knownUids),
           getCachedUserRelationsMap(existingCache.detail.upMid, knownUids),
         ]);
-        cachedMedalUids = Array.from(medalMap.keys());
+        cachedMedalUids = Array.from(medalMap.values())
+          .filter(
+            (m) =>
+              !(
+                needLightedMedal &&
+                m.hasMedal &&
+                m.guardLevel === 0 &&
+                m.medalLighted === null
+              ),
+          )
+          .map((m) => m.uid);
         cachedRelationUids = Array.from(relMap.keys());
         if (cachedMedalUids.length > 0) usedMedalCache = true;
         if (cachedRelationUids.length > 0) usedRelationCache = true;
@@ -1346,6 +1370,13 @@ const handleStartCollect = async (
         tag: "维度完成",
         message: `采集落盘完成：${dimSummary || "无新增维度"}`,
       });
+      for (const note of localPayload.bonusCachedNotes ?? []) {
+        appendDebugLog({
+          level: "cache",
+          tag: "顺带缓存",
+          message: note,
+        });
+      }
     }
 
     const mergedPayload: CollectResponsePayload = {
@@ -1358,6 +1389,12 @@ const handleStartCollect = async (
 
     // 若需要粉丝团维度（抽选要求或免去条件），用 userMedals 正负缓存回填，并对新增未缓存互动候选人按需增量补查
     if (allDims.includes("fansClub") && mode !== "global") {
+      const needLightedMedal = Boolean(
+        (requirements.value.fansClub &&
+          requirements.value.fansClubRequireLighted) ||
+        (filters.value.exemptFansClub &&
+          filters.value.exemptFansClubRequireLighted),
+      );
       const interactionUidSet = new Set<string>();
       for (const dim of ["comments", "danmaku", "reposts", "likes"] as const) {
         for (const u of mergedPayload.dimensions[dim]?.users ?? []) {
@@ -1369,6 +1406,7 @@ const handleStartCollect = async (
           payload: mergedPayload,
           candidateUids: Array.from(interactionUidSet),
           needMedalCheck: true,
+          requireLighted: needLightedMedal,
           auth: activeAuth.value,
           ignoreCache,
           signal: activeAbortController.signal,

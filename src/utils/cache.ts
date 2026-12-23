@@ -220,16 +220,23 @@ export async function getCachedDynamic(
       }
     }
 
-    // 融合同 UP 主共享的舰长 / 粉丝团 / 粉丝列表缓存（取时间戳更新的一份）
+    // 融合同 UP 主共享的舰长 / 粉丝团 / 粉丝列表缓存（完整池优先于候选人子集，否则取时间戳更新的一份）
     if (rec.detail?.upMid) {
       const upPool = await getCachedUpPool(rec.detail.upMid);
       if (upPool) {
         for (const dim of UP_SHARED_DIMS) {
           const sharedDim = upPool.dimensions[dim];
           const localDim = freshDims[dim];
+          const sharedReplacesPartial = Boolean(
+            sharedDim &&
+            !sharedDim.partialCandidateScoped &&
+            localDim?.partialCandidateScoped,
+          );
           if (
             sharedDim &&
-            (!localDim || sharedDim.fetchedAt > localDim.fetchedAt)
+            (!localDim ||
+              sharedReplacesPartial ||
+              sharedDim.fetchedAt > localDim.fetchedAt)
           ) {
             freshDims[dim] = sharedDim;
           }
@@ -246,13 +253,26 @@ export async function getCachedDynamic(
   }
 }
 
-/** 计算当前所选维度中，哪些在本地缓存里缺失或已过 24 小时 */
+/** 计算当前所选维度中，哪些在本地缓存里缺失、仅为候选人子集（不满足全量需求）或已过 24 小时 */
 export function findMissingDimensions(
   cached: CachedDynamicRecord | null,
   requiredDims: FetchDimension[],
+  options?: { allowPartialFollowers?: boolean },
 ): FetchDimension[] {
   if (!cached) return [...requiredDims];
-  return requiredDims.filter((dim) => !cached.dimensions[dim]);
+  const allowPartialFollowers = Boolean(options?.allowPartialFollowers);
+  return requiredDims.filter((dim) => {
+    const entry = cached.dimensions[dim];
+    if (!entry) return true;
+    if (
+      dim === "followers" &&
+      entry.partialCandidateScoped &&
+      !allowPartialFollowers
+    ) {
+      return true;
+    }
+    return false;
+  });
 }
 
 /**
@@ -269,6 +289,34 @@ export async function mergeCachedDynamic(
     ...(existing?.dimensions ?? {}),
     ...incoming.dimensions,
   };
+  // 防止快速通道候选人子集 followers 覆盖已有的完整 followers 池（若两侧皆为子集则并集保留已核验成员）
+  const prevFollowers = existing?.dimensions.followers;
+  const nextFollowers = incoming.dimensions.followers;
+  if (prevFollowers && nextFollowers?.partialCandidateScoped) {
+    const unionMap = new Map(prevFollowers.users.map((u) => [u.uid, u]));
+    for (const u of nextFollowers.users) {
+      const old = unionMap.get(u.uid);
+      unionMap.set(u.uid, {
+        ...old,
+        ...u,
+        uname:
+          u.uname && !u.uname.startsWith("UID_")
+            ? u.uname
+            : old?.uname || u.uname,
+        avatar: u.avatar || old?.avatar || "",
+        actionTime: u.actionTime ?? old?.actionTime,
+      });
+    }
+    mergedDims.followers = prevFollowers.partialCandidateScoped
+      ? {
+          ...nextFollowers,
+          users: Array.from(unionMap.values()),
+        }
+      : {
+          ...prevFollowers,
+          users: Array.from(unionMap.values()),
+        };
+  }
   const warningSet = new Set<string>([
     ...(existing?.warnings ?? []),
     ...incoming.warnings,
@@ -293,8 +341,9 @@ export async function mergeCachedDynamic(
       };
       let upChanged = false;
       for (const dim of UP_SHARED_DIMS) {
-        if (incoming.dimensions[dim]) {
-          nextUpDims[dim] = incoming.dimensions[dim];
+        const incomingDim = incoming.dimensions[dim];
+        if (incomingDim && !incomingDim.partialCandidateScoped) {
+          nextUpDims[dim] = incomingDim;
           upChanged = true;
         }
       }
@@ -309,9 +358,57 @@ export async function mergeCachedDynamic(
         });
       }
 
-      // 2. 将所有粉丝团、舰长、评论勋章及 MedalWall 正负结果批量落盘到 userMedals（24 小时有效）
+      // 2. 将所有粉丝团、舰长、评论勋章、MedalWall 正负结果以及跨 UP 顺带勋章智能合并落盘到 userMedals（24 小时有效）
       const now = Date.now();
       const medalMap = new Map<string, CachedUserMedal>();
+
+      const upsertMedalDraft = (draft: {
+        targetUpMid: string;
+        uid: string;
+        hasMedal: boolean;
+        medalLevel: number;
+        medalName: string;
+        medalLighted: boolean | null;
+        guardLevel: number;
+        authoritative?: boolean;
+      }) => {
+        if (!draft.targetUpMid || !draft.uid) return;
+        const key = `${draft.targetUpMid}:${draft.uid}`;
+        const prev = medalMap.get(key);
+        if (!draft.hasMedal && draft.authoritative) {
+          medalMap.set(key, {
+            key,
+            upMid: draft.targetUpMid,
+            uid: draft.uid,
+            hasMedal: false,
+            medalLevel: 0,
+            medalName: "",
+            medalLighted: false,
+            guardLevel: 0,
+            fetchedAt: now,
+          });
+          return;
+        }
+        const guardLevel = Math.max(prev?.guardLevel ?? 0, draft.guardLevel);
+        const medalLevel = Math.max(prev?.medalLevel ?? 0, draft.medalLevel);
+        const resolvedLighted: boolean | null =
+          guardLevel > 0
+            ? true
+            : draft.medalLighted !== null
+              ? draft.medalLighted
+              : (prev?.medalLighted ?? null);
+        medalMap.set(key, {
+          key,
+          upMid: draft.targetUpMid,
+          uid: draft.uid,
+          hasMedal: Boolean(draft.hasMedal || prev?.hasMedal),
+          medalLevel,
+          medalName: draft.medalName || prev?.medalName || "",
+          medalLighted: resolvedLighted,
+          guardLevel,
+          fetchedAt: now,
+        });
+      };
 
       for (const dim of ["comments", "fansClub", "guards"] as const) {
         for (const u of incoming.dimensions[dim]?.users ?? []) {
@@ -321,50 +418,81 @@ export async function mergeCachedDynamic(
             (u.medalLevel ?? 0) > 0 ||
             (u.guardLevel ?? 0) > 0;
           if (!hasClub) continue;
-          // 评论区 fans_detail 不包含灯牌点亮状态：非大航海且 medalLighted 未知时，不提前写死为 false
-          if (
-            dim === "comments" &&
-            (u.guardLevel ?? 0) === 0 &&
-            u.medalLighted === undefined
-          ) {
-            continue;
-          }
-          const prev = medalMap.get(u.uid);
-          const guardLevel = Math.max(prev?.guardLevel ?? 0, u.guardLevel ?? 0);
-          const medalLevel = Math.max(prev?.medalLevel ?? 0, u.medalLevel ?? 0);
-          const medalLighted = Boolean(
-            guardLevel > 0 || prev?.medalLighted || u.medalLighted === true,
-          );
-          medalMap.set(u.uid, {
-            key: `${upMid}:${u.uid}`,
-            upMid,
+          const guardLevel = u.guardLevel ?? 0;
+          const medalLighted: boolean | null =
+            guardLevel > 0
+              ? true
+              : u.medalLighted === true
+                ? true
+                : u.medalLighted === false
+                  ? false
+                  : null;
+          upsertMedalDraft({
+            targetUpMid: upMid,
             uid: u.uid,
             hasMedal: true,
-            medalLevel,
-            medalName: u.medalName || prev?.medalName || "",
+            medalLevel: u.medalLevel ?? 0,
+            medalName: u.medalName || "",
             medalLighted,
             guardLevel,
-            fetchedAt: now,
           });
         }
       }
 
       for (const m of incoming.checkedMedals ?? []) {
-        medalMap.set(m.uid, {
-          key: `${upMid}:${m.uid}`,
-          upMid,
+        upsertMedalDraft({
+          targetUpMid: upMid,
           uid: m.uid,
           hasMedal: m.hasMedal,
           medalLevel: m.medalLevel,
           medalName: m.medalName,
           medalLighted: m.medalLighted,
           guardLevel: m.guardLevel,
-          fetchedAt: now,
+          authoritative: true,
+        });
+      }
+
+      for (const em of incoming.extraMedals ?? []) {
+        upsertMedalDraft({
+          targetUpMid: em.upMid,
+          uid: em.uid,
+          hasMedal: em.hasMedal,
+          medalLevel: em.medalLevel,
+          medalName: em.medalName,
+          medalLighted: em.medalLighted,
+          guardLevel: em.guardLevel,
         });
       }
 
       if (medalMap.size > 0) {
-        await idbPutBatch(STORE_USER_MEDALS, Array.from(medalMap.values()));
+        // 避免评论区/跨 UP 勋章的 medalLighted=null 覆盖本地已核验好的精确点亮态（true/false）
+        const existingMedals = await idbGetMany<CachedUserMedal>(
+          STORE_USER_MEDALS,
+          Array.from(medalMap.keys()),
+        );
+        const toWrite: CachedUserMedal[] = [];
+        for (const [k, nextRec] of medalMap.entries()) {
+          const old = existingMedals.get(k);
+          if (
+            old &&
+            isFresh(old.fetchedAt, now) &&
+            nextRec.hasMedal &&
+            nextRec.medalLighted === null &&
+            old.hasMedal &&
+            old.medalLighted !== null
+          ) {
+            toWrite.push({
+              ...nextRec,
+              medalLevel: Math.max(old.medalLevel, nextRec.medalLevel),
+              guardLevel: Math.max(old.guardLevel, nextRec.guardLevel),
+              medalName: nextRec.medalName || old.medalName,
+              medalLighted: old.medalLighted,
+            });
+          } else {
+            toWrite.push(nextRec);
+          }
+        }
+        await idbPutBatch(STORE_USER_MEDALS, toWrite);
       }
 
       // 3. 将粉丝列表与精准核验的正负关注结果（含关注时间戳 mtime）批量落盘到 userRelations
@@ -394,36 +522,48 @@ export async function mergeCachedDynamic(
       }
     }
 
-    // 4. 将评论区免费附带的账号 LV 等级与头像沉淀到 userCards（不覆盖已有完整名片）
-    const commentUsers = incoming.dimensions.comments?.users ?? [];
-    const withLevel = commentUsers.filter((u) => typeof u.level === "number");
-    if (withLevel.length > 0) {
-      const existingCards = await idbGetMany<CachedUserCard>(
-        STORE_USER_CARDS,
-        withLevel.map((u) => u.uid),
-      );
-      const nowCard = Date.now();
-      const toSeed: CachedUserCard[] = [];
-      for (const u of withLevel) {
-        const prev = existingCards.get(u.uid);
-        if (prev && isFresh(prev.fetchedAt, nowCard) && prev.level !== null) {
-          continue;
-        }
-        toSeed.push({
+    // 4. 将评论区免费附带的账号 LV 等级与 bonusUserCards（如全局模式 UP 名片）智能合并沉淀到 userCards
+    const cardDraftMap = new Map<
+      string,
+      {
+        uid: string;
+        level: number | null;
+        following: number | null;
+        follower: number | null;
+        avatar?: string;
+        uname?: string;
+      }
+    >();
+
+    for (const u of incoming.dimensions.comments?.users ?? []) {
+      if (typeof u.level === "number") {
+        cardDraftMap.set(u.uid, {
           uid: u.uid,
-          level: u.level ?? null,
-          following:
-            prev && isFresh(prev.fetchedAt, nowCard) ? prev.following : null,
-          follower:
-            prev && isFresh(prev.fetchedAt, nowCard) ? prev.follower : null,
-          avatar: u.avatar || prev?.avatar || "",
-          uname: u.uname || prev?.uname || "",
-          fetchedAt: nowCard,
+          level: u.level,
+          following: null,
+          follower: null,
+          avatar: u.avatar,
+          uname: u.uname,
         });
       }
-      if (toSeed.length > 0) {
-        await idbPutBatch(STORE_USER_CARDS, toSeed);
-      }
+    }
+
+    for (const bc of incoming.bonusUserCards ?? []) {
+      if (!bc.uid) continue;
+      const prev = cardDraftMap.get(bc.uid);
+      cardDraftMap.set(bc.uid, {
+        uid: bc.uid,
+        level: bc.level !== null ? bc.level : (prev?.level ?? null),
+        following:
+          bc.following !== null ? bc.following : (prev?.following ?? null),
+        follower: bc.follower !== null ? bc.follower : (prev?.follower ?? null),
+        avatar: bc.avatar || prev?.avatar || "",
+        uname: bc.uname || prev?.uname || "",
+      });
+    }
+
+    if (cardDraftMap.size > 0) {
+      await mergeCachedUserCardsBatch(Array.from(cardDraftMap.values()));
     }
   } catch {
     // 隐私模式 IndexedDB 不可用时静默降级为纯内存
@@ -493,6 +633,95 @@ export async function saveCachedUserRelation(
 export async function saveCachedUserMedal(rec: CachedUserMedal): Promise<void> {
   try {
     await idbPut(STORE_USER_MEDALS, rec);
+  } catch {
+    // 忽略存储受限
+  }
+}
+
+/** 批量智能合并跨 UP 主顺带勋章（不覆盖已有精确点亮状态） */
+export async function mergeCachedUserMedalsBatch(
+  medals: CachedUserMedal[],
+): Promise<void> {
+  if (medals.length === 0) return;
+  try {
+    const now = Date.now();
+    const existing = await idbGetMany<CachedUserMedal>(
+      STORE_USER_MEDALS,
+      medals.map((m) => m.key),
+    );
+    const toWrite: CachedUserMedal[] = [];
+    for (const nextRec of medals) {
+      const old = existing.get(nextRec.key);
+      if (
+        old &&
+        isFresh(old.fetchedAt, now) &&
+        nextRec.hasMedal &&
+        nextRec.medalLighted === null &&
+        old.hasMedal &&
+        old.medalLighted !== null
+      ) {
+        toWrite.push({
+          ...nextRec,
+          medalLevel: Math.max(old.medalLevel, nextRec.medalLevel),
+          guardLevel: Math.max(old.guardLevel, nextRec.guardLevel),
+          medalName: nextRec.medalName || old.medalName,
+          medalLighted: old.medalLighted,
+        });
+      } else {
+        toWrite.push(nextRec);
+      }
+    }
+    await idbPutBatch(STORE_USER_MEDALS, toWrite);
+  } catch {
+    // 忽略存储受限
+  }
+}
+
+/** 批量智能合并部分/完整用户名片字段（永不以 null 覆盖已缓存的 level/following/follower） */
+export async function mergeCachedUserCardsBatch(
+  drafts: Array<{
+    uid: string;
+    level?: number | null;
+    following?: number | null;
+    follower?: number | null;
+    avatar?: string;
+    uname?: string;
+  }>,
+): Promise<void> {
+  if (drafts.length === 0) return;
+  try {
+    const now = Date.now();
+    const existing = await idbGetMany<CachedUserCard>(
+      STORE_USER_CARDS,
+      drafts.map((d) => d.uid),
+    );
+    const toWrite: CachedUserCard[] = [];
+    for (const d of drafts) {
+      if (!d.uid) continue;
+      const old = existing.get(d.uid);
+      const oldFresh = old && isFresh(old.fetchedAt, now) ? old : null;
+      toWrite.push({
+        uid: d.uid,
+        level:
+          d.level !== undefined && d.level !== null
+            ? d.level
+            : (oldFresh?.level ?? null),
+        following:
+          d.following !== undefined && d.following !== null
+            ? d.following
+            : (oldFresh?.following ?? null),
+        follower:
+          d.follower !== undefined && d.follower !== null
+            ? d.follower
+            : (oldFresh?.follower ?? null),
+        avatar: d.avatar || oldFresh?.avatar || "",
+        uname: d.uname || oldFresh?.uname || "",
+        fetchedAt: now,
+      });
+    }
+    if (toWrite.length > 0) {
+      await idbPutBatch(STORE_USER_CARDS, toWrite);
+    }
   } catch {
     // 忽略存储受限
   }

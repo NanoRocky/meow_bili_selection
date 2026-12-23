@@ -81,6 +81,8 @@ export interface DimensionResult {
   truncated: boolean;
   totalReported?: number;
   warning?: string;
+  /** 标记该维度仅针对当次候选人子集增量核验（例如快速通道关注核验），不覆盖全量 UP 主共享池 */
+  partialCandidateScoped?: boolean;
 }
 
 /** 单个候选人在指定 UP 主处的灯牌查询结论（同时缓存“有几级+是否点亮”与“明确没有灯牌”） */
@@ -91,7 +93,8 @@ export interface CachedUserMedal {
   hasMedal: boolean;
   medalLevel: number;
   medalName: string;
-  medalLighted: boolean;
+  /** true=已点亮，false=已熄灭，null=已知拥有该等级灯牌但尚未核验是否点亮（如评论区 fans_detail / 跨 UP 勋章墙） */
+  medalLighted: boolean | null;
   guardLevel: number;
   fetchedAt: number;
 }
@@ -120,7 +123,17 @@ export interface CollectResponsePayload {
     hasMedal: boolean;
     medalLevel: number;
     medalName: string;
-    medalLighted: boolean;
+    medalLighted: boolean | null;
+    guardLevel: number;
+  }>;
+  /** 顺带从 MedalWall 响应中提取到的该用户在其他 UP 主处的全部粉丝勋章，一并写入 24 小时缓存不浪费 */
+  extraMedals?: Array<{
+    upMid: string;
+    uid: string;
+    hasMedal: boolean;
+    medalLevel: number;
+    medalName: string;
+    medalLighted: boolean | null;
     guardLevel: number;
   }>;
   /** 本次 acc/relation 精准核验得到的关注正负记录（含明确未关注的用户，写入本地 24 小时缓存） */
@@ -129,6 +142,17 @@ export interface CollectResponsePayload {
     followed: boolean;
     followTime?: number;
   }>;
+  /** 拉取主流程中顺带获取到的用户名片/等级/关注数，统一沉淀到 24 小时 userCards 缓存 */
+  bonusUserCards?: Array<{
+    uid: string;
+    level: number | null;
+    following: number | null;
+    follower: number | null;
+    avatar?: string;
+    uname?: string;
+  }>;
+  /** 本次顺带免费缓存命中的可读摘要（供运行调试日志展示） */
+  bonusCachedNotes?: string[];
 }
 
 export interface CollectProgressEvent {
